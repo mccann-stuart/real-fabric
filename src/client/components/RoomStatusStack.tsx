@@ -63,8 +63,8 @@ export function RoomStatusStack({
           <button
             className="button button--compact"
             type="button"
-            aria-label="Retry connection now"
-            title="Retry connection now"
+            aria-label="Retry now — reconnect to room"
+            title="Retry now — reconnect to room"
             onClick={onRetry}
           >
             Retry now
