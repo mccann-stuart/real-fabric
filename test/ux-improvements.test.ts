@@ -703,6 +703,7 @@ describe("Micro-UX & Accessibility Improvements", () => {
 
     expect(idleHtml).toContain('aria-label="Start run 1"');
     expect(idleHtml).toContain('title="Start run 1"');
+    expect(idleHtml).toContain('<time dateTime="PT0M0S">0:00</time>');
 
     const html = renderToStaticMarkup(
       React.createElement(DemoScriptPanel, {
@@ -771,6 +772,7 @@ describe("Micro-UX & Accessibility Improvements", () => {
 
     expect(html).toContain("Required capabilities");
     expect(html).toContain("Optional enhancements");
+    expect(html).toContain('aria-label="Secure context: Ready"');
     expect(html).toContain('aria-label="WebTransport: Ready"');
     expect(html).toContain('title="WebTransport: Ready"');
     expect(html).toContain('aria-label="Microphone: Ready"');
