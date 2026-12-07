@@ -2,9 +2,10 @@
  * §11.2 deliverable three: a non-blocking background reachability test for
  * HTTP/3 and QUIC, run before the room rather than discovered at join.
  *
- * The probe is deliberately draft-free. It opens a WebTransport session and
- * throws it away without exchanging a single MOQT message, so it stays outside
- * the adapter boundary and cannot become a second transport path.
+ * The probe exchanges no MOQT messages: it opens a WebTransport session (with
+ * any adapter-supplied subprotocol token required by the relay's opening
+ * handshake) and throws it away, so draft wire-version constants remain inside
+ * the adapter boundary and this never becomes a second transport path.
  *
  * The discrimination that matters on a conference network is *which* layer
  * failed. A relay that is simply down and a network that filters UDP both look
@@ -46,11 +47,13 @@ export interface ProbeTransport {
 export interface ProbeOptions {
   /** The relay this room would use. Null when none is configured. */
   relayEndpoint: string | null;
+  /** Optional WebTransport subprotocols required by the relay's opening handshake. */
+  protocols?: string[];
   /** A same-origin TCP/TLS control-plane URL used as the comparison leg. */
   controlPlaneUrl?: string;
   timeoutMs?: number;
   /** Injected in tests; defaults to the platform constructor. */
-  openWebTransport?: (url: string) => ProbeTransport;
+  openWebTransport?: (url: string, protocols?: string[]) => ProbeTransport;
   probeControlPlane?: (url: string) => Promise<boolean>;
 }
 
@@ -73,6 +76,7 @@ export function notRunProbe(detail: string): ProbeResult {
 export async function probeRelayReachability(options: ProbeOptions): Promise<ProbeResult> {
   const {
     relayEndpoint,
+    protocols,
     controlPlaneUrl = "/api/health",
     timeoutMs = DEFAULT_TIMEOUT_MS,
     openWebTransport,
@@ -103,6 +107,7 @@ export async function probeRelayReachability(options: ProbeOptions): Promise<Pro
   const transport = await raceWithTimeout(
     openWebTransport ?? defaultOpenWebTransport,
     relayEndpoint,
+    protocols,
     timeoutMs,
   );
   const elapsedMs = Date.now() - startedAt;
@@ -164,8 +169,9 @@ function endpointHost(endpoint: string): string {
 }
 
 async function raceWithTimeout(
-  open: (url: string) => ProbeTransport,
+  open: (url: string, protocols?: string[]) => ProbeTransport,
   url: string,
+  protocols: string[] | undefined,
   timeoutMs: number,
 ): Promise<{
   reachable: boolean;
@@ -174,7 +180,7 @@ async function raceWithTimeout(
 }> {
   let session: ProbeTransport;
   try {
-    session = open(url);
+    session = open(url, protocols);
   } catch {
     return {
       reachable: false,
@@ -213,11 +219,13 @@ async function raceWithTimeout(
   }
 }
 
-function defaultOpenWebTransport(url: string): ProbeTransport {
-  const transport = new WebTransport(url, {
+function defaultOpenWebTransport(url: string, protocols?: string[]): ProbeTransport {
+  const options: WebTransportOptions & { protocols?: string[] } = {
     requireUnreliable: true,
     congestionControl: "low-latency",
-  });
+    ...(protocols && protocols.length > 0 ? { protocols } : {}),
+  };
+  const transport = new WebTransport(url, options);
   const diagnostics = transport as WebTransport & {
     reliability?: ProbeTransport["reliability"];
     congestionControl?: ProbeTransport["congestionControl"];

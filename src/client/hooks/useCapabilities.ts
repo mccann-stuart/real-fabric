@@ -4,7 +4,10 @@ import type { BrowserCapabilityEvidence } from "../../shared/pinnedConfiguration
 import { fetchHealth } from "../api";
 import { probeOpusEncoderSupport } from "../audio/CaptureController";
 import { inspectAudioWorkletCaptureSupport } from "../audio/UniversalAudioCaptureAdapter";
-import { draftsFramedByClient } from "../transport/MoqTransportAdapter";
+import {
+  draftsFramedByClient,
+  webTransportProtocolsForDraft,
+} from "../transport/MoqTransportAdapter";
 import { notRunProbe, type ProbeResult, probeRelayReachability } from "../transport/NetworkProbe";
 
 export type CheckState =
@@ -59,6 +62,7 @@ export interface EvaluatedCapabilities
     | "failure"
   > {
   relayEndpoint: string | null;
+  relayProtocols: string[];
 }
 
 const MICROPHONE_TEST_FFT_SIZE = 256;
@@ -173,10 +177,12 @@ export async function evaluateCapabilities(
   let relayReason = "The room service is unreachable.";
   let failure: FailureCode | null = null;
   let relayEndpoint: string | null = null;
+  let relayProtocols: string[] = [];
 
   try {
     const health = await fetchHealthImpl();
     relayEndpoint = health.relayEndpoint;
+    relayProtocols = webTransportProtocolsForDraft(health.draft);
     const framed = draftsFramedByClient();
     const endpoint = health.relayEndpointName ?? "no configured endpoint";
 
@@ -241,6 +247,7 @@ export async function evaluateCapabilities(
     relayReason,
     failure,
     relayEndpoint,
+    relayProtocols,
   };
 }
 
@@ -257,7 +264,7 @@ export function useCapabilities() {
       const evaluation = await evaluateCapabilities();
       if (!active) return;
 
-      const { relayEndpoint, ...evaluatedReport } = evaluation;
+      const { relayEndpoint, relayProtocols, ...evaluatedReport } = evaluation;
       setReport((current) => ({
         ...current,
         ...evaluatedReport,
@@ -270,7 +277,10 @@ export function useCapabilities() {
         ...current,
         network: { ...current.network, state: "probing", detail: "Testing HTTP/3 and QUIC…" },
       }));
-      const network = await probeRelayReachability({ relayEndpoint });
+      const network = await probeRelayReachability({
+        relayEndpoint,
+        protocols: relayProtocols,
+      });
       if (!active) return;
       const transportCapabilities = classifyTransportCapabilities(network);
       setReport((current) => ({

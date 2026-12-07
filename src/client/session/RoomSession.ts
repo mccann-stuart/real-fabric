@@ -55,6 +55,7 @@ import {
   type MoqNegotiation,
   MoqTransportAdapter,
   MoqTransportError,
+  webTransportProtocolsForDraft,
 } from "../transport/MoqTransportAdapter";
 import { notRunProbe, type ProbeResult, probeRelayReachability } from "../transport/NetworkProbe";
 import { ReconnectionPolicy } from "./ReconnectionPolicy";
@@ -507,7 +508,8 @@ export class RoomSession {
 
   private async runNetworkProbe(room: RoomSnapshot): Promise<void> {
     const relayEndpoint = room.transport.endpoint || null;
-    this.network = await probeRelayReachability({ relayEndpoint });
+    const protocols = webTransportProtocolsForDraft(room.transport.draft);
+    this.network = await probeRelayReachability({ relayEndpoint, protocols });
     this.log.record("connect", `HTTP/3 reachability: ${this.network.detail}`);
     this.emit();
   }

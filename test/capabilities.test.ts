@@ -67,6 +67,7 @@ describe("Capabilities Evaluation", () => {
     expect(fetchHealthMock).toHaveBeenCalledTimes(1);
     expect(result.relay).toBe("ready");
     expect(result.relayEndpoint).toBe("https://relay.example.com");
+    expect(result.relayProtocols).toEqual(["moqt-18"]);
   });
 
   it("handles missing relay endpoint with draft_endpoint_missing failure", async () => {

@@ -31,6 +31,7 @@ import {
   isTrackNotFoundError,
   MoqTransportAdapter,
   MoqTransportError,
+  webTransportProtocolsForDraft,
 } from "../src/client/transport/MoqTransportAdapter";
 import { HOTSPOT_REMEDIATION, probeRelayReachability } from "../src/client/transport/NetworkProbe";
 import {
@@ -337,6 +338,39 @@ describe("M1 — pre-flight HTTP/3 and QUIC probe", () => {
     });
     expect(offline.state).toBe("endpoint_unreachable");
     expect(offline.remediation).not.toBe(HOTSPOT_REMEDIATION);
+  });
+
+  it("forwards draft WebTransport subprotocols to the reachability probe", async () => {
+    let observedOptions: (WebTransportOptions & { protocols?: string[] }) | undefined;
+    Object.defineProperty(globalThis, "WebTransport", {
+      value: class {
+        readonly ready = Promise.resolve();
+        readonly reliability = "supports-unreliable" as const;
+        readonly congestionControl = "low-latency" as const;
+        constructor(_url: string | URL, options?: WebTransportOptions & { protocols?: string[] }) {
+          observedOptions = options;
+        }
+        close() {}
+      },
+      configurable: true,
+    });
+    try {
+      expect(webTransportProtocolsForDraft("18")).toEqual(["moqt-18"]);
+      expect(webTransportProtocolsForDraft("99")).toEqual([]);
+      const result = await probeRelayReachability({
+        relayEndpoint: "https://draft-18.example.invalid",
+        protocols: webTransportProtocolsForDraft("18"),
+        probeControlPlane: async () => true,
+      });
+      expect(result.state).toBe("reachable");
+      expect(observedOptions).toEqual({
+        requireUnreliable: true,
+        congestionControl: "low-latency",
+        protocols: ["moqt-18"],
+      });
+    } finally {
+      Reflect.deleteProperty(globalThis, "WebTransport");
+    }
   });
 
   it("treats a hanging handshake as a failure rather than waiting forever", async () => {

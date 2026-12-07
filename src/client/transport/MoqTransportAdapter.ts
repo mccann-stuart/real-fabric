@@ -84,6 +84,15 @@ export function draftsFramedByClient(): MoqDraft[] {
   );
 }
 
+/**
+ * WebTransport subprotocol tokens for a known draft, kept inside the adapter
+ * boundary so reachability probes never hardcode wire-version strings.
+ */
+export function webTransportProtocolsForDraft(draft: string): string[] {
+  const profile = DRAFT_REGISTRY[draft as MoqDraft];
+  return profile ? [profile.wireVersion] : [];
+}
+
 /** One client or server SETUP option, rendered for the inspector. */
 export interface SetupParameterRecord {
   name: string;
