@@ -97,9 +97,9 @@ describe("Real Fabric Worker", () => {
     expect(await response.json()).toEqual({
       ok: true,
       service: "real-fabric",
-      draft: "16",
-      relayEndpoint: "https://draft-16.example.invalid",
-      relayEndpointName: "draft-16.example.invalid",
+      draft: "18",
+      relayEndpoint: "https://draft-18.example.invalid",
+      relayEndpointName: "draft-18.example.invalid",
       relayCredentialConfigured: true,
       relayCredentialStatus: "available",
       // Gate 1 has not run. Naming the endpoint is not claiming it works.

@@ -123,7 +123,7 @@ const REGISTRY: Record<FailureCode, FailureState> = {
     code: "relay_auth_unavailable",
     title: "Relay credential unavailable",
     experience:
-      "The configured draft-16 relay requires a provisioned credential, so live audio cannot start.",
+      "The configured draft-18 relay requires a provisioned credential, so live audio cannot start.",
     behaviour:
       "No WebTransport session is attempted. Room membership, routing, inspection and presenter simulation remain available.",
     recovery: "Configure MOQ_RELAY_TOKEN with a current Cloudflare publish-and-subscribe token.",
@@ -137,7 +137,7 @@ const REGISTRY: Record<FailureCode, FailureState> = {
       "WebTransport opened, but the relay did not complete the required MOQT setup for the pinned draft.",
     behaviour:
       "The partial session is closed immediately. The same deterministic protocol refusal is not retried as a transient outage.",
-    recovery: "Check the pinned draft, relay feature matrix and SERVER_SETUP trace.",
+    recovery: "Check the pinned draft, relay feature matrix and SETUP trace.",
     severity: "blocking",
     blocksPublication: true,
   },
@@ -159,7 +159,7 @@ const REGISTRY: Record<FailureCode, FailureState> = {
     behaviour:
       "Discovery falls back to the room service control channel. Audio object arrival remains the source of truth for connected.",
     recovery:
-      "None required. The configured draft-16 endpoint is recorded as using control-channel discovery.",
+      "None required. The configured draft-18 endpoint is recorded as using control-channel discovery.",
     severity: "degraded",
     blocksPublication: false,
   },

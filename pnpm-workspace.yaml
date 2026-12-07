@@ -23,4 +23,4 @@ onlyBuiltDependencies:
   - "workerd"
 
 patchedDependencies:
-  moqtail@0.12.1: patches/moqtail@0.12.1.patch
+  moqtail@0.13.0: patches/moqtail@0.13.0.patch

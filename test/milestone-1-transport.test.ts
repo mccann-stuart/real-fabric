@@ -1,16 +1,19 @@
 import {
+  ControlMessage,
   FilterType,
   FullTrackName,
   GroupOrder,
   MOQtailClient,
   Publish,
-  PublishOk,
   ReasonPhrase,
   RequestError,
   RequestErrorCode,
-  Subscribe,
+  RequestOk,
+  type RequestStream,
+  Setup,
+  SetupOptions,
+  StreamResetCode,
   SubscribeOk,
-  Unsubscribe,
 } from "moqtail";
 import { describe, expect, it, vi } from "vitest";
 import { ReconnectionPolicy, TERMINAL_AFTER_MS } from "../src/client/session/ReconnectionPolicy";
@@ -55,7 +58,7 @@ describe("M1 — draft registry and relay interoperability", () => {
   it("frames exactly the drafts the pinned client library implements", () => {
     // Read from the library, so bumping moqtail moves this rather than a
     // hand-maintained assertion drifting away from the wire encoder.
-    expect(draftsFramedByClient()).toEqual(["16"]);
+    expect(draftsFramedByClient()).toEqual(["18"]);
   });
 
   it("pins the milestone to a draft it can actually frame", () => {
@@ -81,7 +84,7 @@ describe("M1 — draft registry and relay interoperability", () => {
     const failure = error as MoqTransportError;
     expect(failure.code).toBe("draft_mismatch");
     // H1: both sides named, and the absence of a fallback stated outright.
-    expect(failure.message).toContain("moqt-16");
+    expect(failure.message).toContain("moqt-18");
     expect(failure.message).toContain("draft 20");
     expect(failure.message).toMatch(/no downgrade was attempted/i);
     // Nothing was negotiated, so nothing may claim it was.
@@ -102,7 +105,7 @@ describe("M1 — draft registry and relay interoperability", () => {
     expect("WebTransport" in globalThis).toBe(false);
     const adapter = new MoqTransportAdapter();
     await expect(
-      adapter.connect("https://draft-16.example.invalid", "", PINNED_MOQT_DRAFT),
+      adapter.connect("https://draft-18.example.invalid", "", PINNED_MOQT_DRAFT),
     ).rejects.toMatchObject({ code: "draft_unavailable" });
     expect(adapter.sessionStats().negotiation).toBeNull();
   });
@@ -117,7 +120,7 @@ describe("M1 — draft registry and relay interoperability", () => {
     try {
       const adapter = new MoqTransportAdapter();
       await expect(
-        adapter.connect("https://draft-16.example.invalid", "", PINNED_MOQT_DRAFT),
+        adapter.connect("https://draft-18.example.invalid", "", PINNED_MOQT_DRAFT),
       ).rejects.toMatchObject({ code: "relay_configuration" });
       expect(adapter.sessionStats().negotiation).toBeNull();
       expect(adapter.sessionStats().state).not.toBe("connected");
@@ -148,22 +151,82 @@ describe("M1 — draft registry and relay interoperability", () => {
     try {
       const adapter = new MoqTransportAdapter();
       const error = await adapter
-        .connect("https://draft-16.example.invalid/relay", "provisioned token", PINNED_MOQT_DRAFT)
+        .connect("https://draft-18.example.invalid/relay", "provisioned token", PINNED_MOQT_DRAFT)
         .then(
           () => null,
           (thrown: unknown) => thrown,
         );
 
-      expect(observedProtocols).toEqual(["moqt-16"]);
+      expect(observedProtocols).toEqual(["moqt-18"]);
       expect(observedRequireUnreliable).toBe(true);
       expect(observedCongestionControl).toBe("low-latency");
       expect(new Set(observedProtocols).size).toBe(observedProtocols.length);
-      expect(observedUrl).toBe("https://draft-16.example.invalid/relay/provisioned%20token");
+      expect(observedUrl).toBe("https://draft-18.example.invalid/relay/provisioned%20token");
       expect(error).toMatchObject({ code: "relay_unavailable" });
       expect((error as Error).message).not.toContain("provisioned token");
     } finally {
       Reflect.deleteProperty(globalThis, "WebTransport");
     }
+  });
+
+  it("validates draft-18 SETUP options and redacts credentials in the handshake record", () => {
+    const adapter = new MoqTransportAdapter();
+    const serverSetup = new Setup(
+      new SetupOptions()
+        .addMoqtImplementation("cloudflare-moq-draft-18")
+        .addPath("/relay/secret-token")
+        .build(),
+    );
+    const internal = adapter as unknown as {
+      client: { serverSetup: Setup };
+      stats: ReturnType<MoqTransportAdapter["sessionStats"]>;
+      validateHandshake: (input: {
+        draft: "18";
+        profile: { wireVersion: string; note: string };
+        endpointName: string;
+        clientSetup: ReturnType<SetupOptions["build"]> | null;
+        serverSetupObserved: boolean;
+        credential: string;
+      }) => ReturnType<MoqTransportAdapter["sessionStats"]>["negotiation"];
+    };
+    internal.client = { serverSetup };
+    internal.stats = {
+      ...adapter.sessionStats(),
+      transportReliability: "supports-unreliable",
+      congestionControl: "low-latency",
+    };
+
+    const negotiation = internal.validateHandshake({
+      draft: "18",
+      profile: { wireVersion: "moqt-18", note: "draft 18" },
+      endpointName: "draft-18.example.invalid",
+      clientSetup: new SetupOptions().build(),
+      serverSetupObserved: true,
+      credential: "secret-token",
+    });
+
+    expect(negotiation).toMatchObject({
+      requestedDraft: "18",
+      negotiatedDraft: "18",
+      wireVersion: "moqt-18",
+      alpnOffered: ["moqt-18"],
+      endpointName: "draft-18.example.invalid",
+      maxRequestId: null,
+      serverSetup: [
+        { name: "MOQT_IMPLEMENTATION", value: "cloudflare-moq-draft-18" },
+        { name: "PATH", value: "/relay/[credential redacted]" },
+      ],
+    });
+    expect(() =>
+      internal.validateHandshake({
+        draft: "18",
+        profile: { wireVersion: "moqt-18", note: "draft 18" },
+        endpointName: "draft-18.example.invalid",
+        clientSetup: [],
+        serverSetupObserved: false,
+        credential: "secret-token",
+      }),
+    ).toThrow(/sent no SETUP/i);
   });
 
   it("treats deterministic transport failures as blocked rather than retryable", () => {
@@ -243,7 +306,7 @@ describe("M1 — pre-flight HTTP/3 and QUIC probe", () => {
 
   it("reports the network path without claiming a MOQT session works", async () => {
     const result = await probeRelayReachability({
-      relayEndpoint: "https://draft-16.example.invalid",
+      relayEndpoint: "https://draft-18.example.invalid",
       openWebTransport: reachable,
       probeControlPlane: async () => true,
     });
@@ -254,7 +317,7 @@ describe("M1 — pre-flight HTTP/3 and QUIC probe", () => {
   it("separates filtered UDP from a dead connection using the TCP leg", async () => {
     // §11.2: HTTPS works, HTTP/3 does not — the venue-network signature.
     const filtered = await probeRelayReachability({
-      relayEndpoint: "https://draft-16.example.invalid",
+      relayEndpoint: "https://draft-18.example.invalid",
       openWebTransport: refused,
       probeControlPlane: async () => true,
       timeoutMs: 10,
@@ -267,7 +330,7 @@ describe("M1 — pre-flight HTTP/3 and QUIC probe", () => {
     expect(filtered.detail).toMatch(/a relay that is down looks the same/i);
 
     const offline = await probeRelayReachability({
-      relayEndpoint: "https://draft-16.example.invalid",
+      relayEndpoint: "https://draft-18.example.invalid",
       openWebTransport: refused,
       probeControlPlane: async () => false,
       timeoutMs: 10,
@@ -278,7 +341,7 @@ describe("M1 — pre-flight HTTP/3 and QUIC probe", () => {
 
   it("treats a hanging handshake as a failure rather than waiting forever", async () => {
     const result = await probeRelayReachability({
-      relayEndpoint: "https://draft-16.example.invalid",
+      relayEndpoint: "https://draft-18.example.invalid",
       openWebTransport: () => ({ ready: new Promise<void>(() => {}), close: () => undefined }),
       probeControlPlane: async () => true,
       timeoutMs: 20,
@@ -1045,7 +1108,7 @@ describe("M1 — bounded session recovery", () => {
         routing: [],
         transport: {
           availability: "available",
-          endpoint: "https://draft-16.example.invalid",
+          endpoint: "https://draft-18.example.invalid",
           draft: PINNED_MOQT_DRAFT,
           discovery: "unknown",
         },
@@ -1107,7 +1170,7 @@ describe("M1 — bounded session recovery", () => {
         routing: [],
         transport: {
           availability: "available",
-          endpoint: "https://draft-16.example.invalid",
+          endpoint: "https://draft-18.example.invalid",
           draft: PINNED_MOQT_DRAFT,
           discovery: "unknown",
         },
@@ -1234,7 +1297,7 @@ describe("M1 — bounded session recovery", () => {
 
     let replacementSettled = false;
     const replacement = adapter
-      .connect("https://draft-16.example.invalid", "credential", "unknown")
+      .connect("https://draft-18.example.invalid", "credential", "unknown")
       .catch((error: unknown) => {
         replacementSettled = true;
         return error;
@@ -1249,17 +1312,32 @@ describe("M1 — bounded session recovery", () => {
     expect(internal.client).toBeNull();
   });
 
-  it("ends an explicit subscription reader and retires its alias on unsubscribe", async () => {
+  it("ends an explicit subscription reader, resets its request stream and retires its alias on unsubscribe", async () => {
     const client = Reflect.construct(MOQtailClient, []) as MOQtailClient;
-    const send = vi.fn(async (message: { requestId: bigint }) => {
-      if (message instanceof Subscribe) {
-        const pending = client.requests.get(message.requestId) as {
-          resolve: (response: SubscribeOk) => void;
-        };
-        pending.resolve(SubscribeOk.create(message.requestId, 11n, []));
-      }
-    });
-    client.controlStream = { send } as unknown as typeof client.controlStream;
+    let abortedReason: unknown;
+    let cancelledReason: unknown;
+    let readController!: ReadableStreamDefaultController<Uint8Array>;
+    const createBidirectionalStream = vi.fn(async () => ({
+      readable: new ReadableStream<Uint8Array>({
+        start(controller) {
+          readController = controller;
+        },
+        cancel(reason) {
+          cancelledReason = reason;
+        },
+      }),
+      writable: new WritableStream<Uint8Array>({
+        write() {
+          readController.enqueue(
+            ControlMessage.serialize(SubscribeOk.create(11n, [])).toUint8Array(),
+          );
+        },
+        abort(reason) {
+          abortedReason = reason;
+        },
+      }),
+    }));
+    client.webTransport = { createBidirectionalStream } as unknown as WebTransport;
     const subscription = await client.subscribe({
       fullTrackName: FullTrackName.tryNew("demo/room", "audio/participant"),
       priority: 0,
@@ -1274,30 +1352,33 @@ describe("M1 — bounded session recovery", () => {
     await client.unsubscribe(subscription.requestId);
 
     await expect(waitingForObject).resolves.toMatchObject({ done: true });
-    expect(send).toHaveBeenCalledWith(expect.any(Unsubscribe));
+    expect(abortedReason).toMatchObject({ streamErrorCode: StreamResetCode.Cancelled });
+    expect(cancelledReason).toMatchObject({ streamErrorCode: StreamResetCode.Cancelled });
     expect(client.subscriptions.size).toBe(0);
     expect(client.aliasFullTrackNameMap.size).toBe(0);
     expect(client.subscriptionAliasMap.size).toBe(0);
+    expect(client.retiredTrackAliases.has(11n)).toBe(true);
     reader.releaseLock();
   });
 
-  it("sends UNSUBSCRIBE and retires a publisher-pushed alias", async () => {
+  it("resets the request stream and retires a publisher-pushed alias on unsubscribe", async () => {
     const client = Reflect.construct(MOQtailClient, []) as MOQtailClient;
-    const send = vi.fn().mockResolvedValue(undefined);
-    client.controlStream = { send } as unknown as typeof client.controlStream;
+    const reset = vi.fn().mockResolvedValue(undefined);
+    const requestStream = { reset } as unknown as RequestStream;
     const message = new Publish(7n, FullTrackName.tryNew("demo/room", "audio/participant"), 3n, []);
-    const reader = client.acceptPushedTrack(message).getReader();
+    const reader = client.acceptPushedTrack(message, requestStream).getReader();
     const waitingForObject = reader.read();
 
     await client.unsubscribe(message.requestId);
 
     await expect(waitingForObject).resolves.toMatchObject({ done: true });
-    expect(send).toHaveBeenCalledWith(expect.any(Unsubscribe));
+    expect(reset).toHaveBeenCalledWith(StreamResetCode.Cancelled);
     expect(client.subscriptions.size).toBe(0);
     expect(client.aliasFullTrackNameMap.size).toBe(0);
     expect(client.subscriptionAliasMap.size).toBe(0);
+    expect(client.retiredTrackAliases.has(3n)).toBe(true);
     await client.unsubscribe(message.requestId);
-    expect(send).toHaveBeenCalledOnce();
+    expect(reset).toHaveBeenCalledOnce();
     reader.releaseLock();
   });
 
@@ -1411,12 +1492,7 @@ describe("M1 — bounded session recovery", () => {
       publish: vi
         .fn()
         .mockResolvedValue(
-          new RequestError(
-            1n,
-            RequestErrorCode.DoesNotExist,
-            0n,
-            new ReasonPhrase("namespace denied"),
-          ),
+          new RequestError(RequestErrorCode.DoesNotExist, 0n, new ReasonPhrase("namespace denied")),
         ),
     };
     const adapter = new MoqTransportAdapter();
@@ -1447,13 +1523,19 @@ describe("M1 — bounded session recovery", () => {
     const onTrackPublished = vi.fn();
     const adapter = new MoqTransportAdapter({ onTrackPublished });
     const send = vi.fn().mockResolvedValue(undefined);
+    const close = vi.fn().mockResolvedValue(undefined);
+    const requestStream = { send, close } as unknown as RequestStream;
     const subscribe = vi.fn();
     const unsubscribe = vi.fn().mockResolvedValue(undefined);
-    const client = { controlStream: { send }, subscribe, unsubscribe };
+    const client = { subscribe, unsubscribe };
     const internal = adapter as unknown as {
       client: typeof client;
       stats: ReturnType<MoqTransportAdapter["sessionStats"]>;
-      handlePeerPublish: (message: Publish, stream: ReadableStream<never>) => Promise<void>;
+      handlePeerPublish: (
+        message: Publish,
+        stream: ReadableStream<never>,
+        requestStream?: RequestStream,
+      ) => Promise<void>;
     };
     internal.client = client;
     internal.stats = { ...adapter.sessionStats(), state: "connected" };
@@ -1461,9 +1543,9 @@ describe("M1 — bounded session recovery", () => {
     const message = new Publish(7n, FullTrackName.tryNew(track.namespace, track.name), 3n, []);
     const pushedStream = new ReadableStream<never>();
 
-    await internal.handlePeerPublish(message, pushedStream);
+    await internal.handlePeerPublish(message, pushedStream, requestStream);
 
-    expect(send).toHaveBeenCalledWith(expect.any(PublishOk));
+    expect(send).toHaveBeenCalledWith(expect.any(RequestOk));
     expect(onTrackPublished).toHaveBeenCalledWith(track);
     const stream = await adapter.subscribe(track);
     expect(stream).toBeInstanceOf(ReadableStream);
@@ -1476,12 +1558,18 @@ describe("M1 — bounded session recovery", () => {
   it("cancels a pushed publication before it is consumed when listening stops", async () => {
     const adapter = new MoqTransportAdapter();
     const send = vi.fn().mockResolvedValue(undefined);
+    const close = vi.fn().mockResolvedValue(undefined);
+    const requestStream = { send, close } as unknown as RequestStream;
     const unsubscribe = vi.fn().mockResolvedValue(undefined);
-    const client = { controlStream: { send }, unsubscribe };
+    const client = { unsubscribe };
     const internal = adapter as unknown as {
       client: typeof client;
       stats: ReturnType<MoqTransportAdapter["sessionStats"]>;
-      handlePeerPublish: (message: Publish, stream: ReadableStream<never>) => Promise<void>;
+      handlePeerPublish: (
+        message: Publish,
+        stream: ReadableStream<never>,
+        requestStream?: RequestStream,
+      ) => Promise<void>;
     };
     internal.client = client;
     internal.stats = { ...adapter.sessionStats(), state: "connected" };
@@ -1490,7 +1578,7 @@ describe("M1 — bounded session recovery", () => {
     const cancel = vi.fn().mockResolvedValue(undefined);
     const stream = { cancel } as unknown as ReadableStream<never>;
 
-    await internal.handlePeerPublish(message, stream);
+    await internal.handlePeerPublish(message, stream, requestStream);
     await adapter.unsubscribe(track);
 
     expect(unsubscribe).toHaveBeenCalledWith(7n);
@@ -1550,11 +1638,17 @@ describe("M1 — bounded session recovery", () => {
   it("sends UNINTERESTED only when the local track control opts out", async () => {
     const adapter = new MoqTransportAdapter({ shouldAcceptPublishedTrack: () => false });
     const send = vi.fn().mockResolvedValue(undefined);
-    const client = { controlStream: { send }, subscriptions: new Map() };
+    const close = vi.fn().mockResolvedValue(undefined);
+    const requestStream = { send, close } as unknown as RequestStream;
+    const client = { subscriptions: new Map() };
     const internal = adapter as unknown as {
       client: typeof client;
       stats: ReturnType<MoqTransportAdapter["sessionStats"]>;
-      handlePeerPublish: (message: Publish, stream: ReadableStream<never>) => Promise<void>;
+      handlePeerPublish: (
+        message: Publish,
+        stream: ReadableStream<never>,
+        requestStream?: RequestStream,
+      ) => Promise<void>;
     };
     internal.client = client;
     internal.stats = { ...adapter.sessionStats(), state: "connected" };
@@ -1565,17 +1659,19 @@ describe("M1 — bounded session recovery", () => {
       [],
     );
 
-    await internal.handlePeerPublish(message, new ReadableStream<never>());
+    await internal.handlePeerPublish(message, new ReadableStream<never>(), requestStream);
 
     const response = send.mock.calls[0]?.[0] as RequestError;
     expect(response).toBeInstanceOf(RequestError);
-    expect(response.requestId).toBe(8n);
     expect(response.errorCode).toBe(RequestErrorCode.Uninterested);
+    expect(close).toHaveBeenCalledOnce();
   });
 
   it("removes MOQtail's eager alias state when a pushed publication is refused", async () => {
     const adapter = new MoqTransportAdapter({ shouldAcceptPublishedTrack: () => false });
     const send = vi.fn().mockResolvedValue(undefined);
+    const close = vi.fn().mockResolvedValue(undefined);
+    const requestStream = { send, close } as unknown as RequestStream;
     const removeMappingByRequestId = vi.fn();
     const message = new Publish(
       8n,
@@ -1585,7 +1681,6 @@ describe("M1 — bounded session recovery", () => {
     );
     const receiver = { requestId: 2n, publishedRequestId: 8n, isCanceled: false };
     const client = {
-      controlStream: { send },
       subscriptions: new Map([[4n, receiver]]),
       aliasFullTrackNameMap: new Map([[4n, message.fullTrackName]]),
       subscriptionAliasMap: new Map([[2n, 4n]]),
@@ -1595,12 +1690,16 @@ describe("M1 — bounded session recovery", () => {
     const internal = adapter as unknown as {
       client: typeof client;
       stats: ReturnType<MoqTransportAdapter["sessionStats"]>;
-      handlePeerPublish: (message: Publish, stream: ReadableStream<never>) => Promise<void>;
+      handlePeerPublish: (
+        message: Publish,
+        stream: ReadableStream<never>,
+        requestStream?: RequestStream,
+      ) => Promise<void>;
     };
     internal.client = client;
     internal.stats = { ...adapter.sessionStats(), state: "connected" };
 
-    await internal.handlePeerPublish(message, new ReadableStream<never>());
+    await internal.handlePeerPublish(message, new ReadableStream<never>(), requestStream);
 
     expect(receiver.isCanceled).toBe(true);
     expect(client.subscriptions.size).toBe(0);

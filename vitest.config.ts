@@ -12,8 +12,8 @@ export default defineConfig({
         compatibilityFlags: ["nodejs_compat"],
         bindings: {
           APP_ENV: "test",
-          MOQT_DRAFT: "16",
-          MOQ_RELAY_URL: "https://draft-16.example.invalid",
+          MOQT_DRAFT: "18",
+          MOQ_RELAY_URL: "https://draft-18.example.invalid",
           MOQ_RELAY_TOKEN:
             "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJleHAiOjQxMDI0NDQ4MDB9.test-signature",
           MOQT_TRANSPORT_VERIFIED: "false",

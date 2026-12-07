@@ -10,15 +10,15 @@ overrides:
   miniflare>undici: 8.12.2
 
 patchedDependencies:
-  moqtail@0.12.1: 08ba3247d536895188668d451ebf20a009c303af5c48299ac301da7772925d81
+  moqtail@0.13.0: d2faddeeb686ff1f11c22c4a218b2afa6fe0910c61d1a1e5d8d4ba9ffa1e841b
 
 importers:
 
   .:
     dependencies:
       moqtail:
-        specifier: 0.12.1
-        version: 0.12.1(patch_hash=08ba3247d536895188668d451ebf20a009c303af5c48299ac301da7772925d81)
+        specifier: 0.13.0
+        version: 0.13.0(patch_hash=d2faddeeb686ff1f11c22c4a218b2afa6fe0910c61d1a1e5d8d4ba9ffa1e841b)
       react:
         specifier: 19.2.8
         version: 19.2.8
@@ -993,8 +993,8 @@ packages:
     resolution: {integrity: sha512-Bv1j2kcKKNwXLWuCx+j0xGt7z318mqQkJmEN6ellM9sCESbPBDTM9ofZMbKqx47jSnoGA3CiaUkAmzGVXUa/wQ==}
     engines: {node: '>=22.0.0'}
 
-  moqtail@0.12.1:
-    resolution: {integrity: sha512-MU8O4VXOXEpxQW3khP9EO/JVonMbl6PfVLjZb2M7b2G+zX65TP/YfL6y9P6kdvhETr3W7YSFCAaqil68SMGgZw==}
+  moqtail@0.13.0:
+    resolution: {integrity: sha512-lyfl9ZRH0ViJX7PjLecY+C7eRNKcdSyFeulWBQfuA23RsmFx3h+aUHg0elYPuI6J76rFs8s0xv385B/K2KDqdg==}
 
   nanoid@3.3.18:
     resolution: {integrity: sha512-DTg4MJbGMWkfi6VZFdNt2/caMbQy4Ou+Op/hJQvGEWcnVfoA1QA+xzRKAzw9jD6+GVOOeYr/mIcuDSdug6F6+w==}
@@ -1881,7 +1881,7 @@ snapshots:
       - bufferutil
       - utf-8-validate
 
-  moqtail@0.12.1(patch_hash=08ba3247d536895188668d451ebf20a009c303af5c48299ac301da7772925d81): {}
+  moqtail@0.13.0(patch_hash=d2faddeeb686ff1f11c22c4a218b2afa6fe0910c61d1a1e5d8d4ba9ffa1e841b): {}
 
   nanoid@3.3.18: {}
 

@@ -1,0 +1,440 @@
+diff --git a/dist/client-BzncAN14.mjs b/dist/client-BzncAN14.mjs
+--- a/dist/client-BzncAN14.mjs
++++ b/dist/client-BzncAN14.mjs
+@@ -1043,13 +1043,16 @@
+ 	client.aliasFullTrackNameMap.set(msg.trackAlias, msg.fullTrackName);
+ 	const receiver = {
+ 		requestId: localPseudoRequestId,
++		publishedRequestId: msg.requestId,
++		requestStream: stream,
++		isCanceled: false,
+ 		streamsAccepted: 0,
+ 		largestLocation: void 0,
+ 		controller: streamController
+ 	};
+ 	client.subscriptions.set(msg.trackAlias, receiver);
+-	if (client.onPeerPublish) client.onPeerPublish(msg, objects);
+-	await stream.send(new RequestOk());
++	if (client.onPeerPublish) await client.onPeerPublish(msg, objects, stream);
++	else await stream.send(new RequestOk());
+ };
+ //#endregion
+ //#region src/client/handler/publish_blocked.ts
+@@ -2525,6 +2528,7 @@
+ 	* Maps track aliases to full track names for quick resolution during data handling.
+ 	*/
+ 	aliasFullTrackNameMap = /* @__PURE__ */ new Map();
++	retiredTrackAliases = /* @__PURE__ */ new Set();
+ 	/**
+ 	* Pending state updates keyed by requestId and applied once a new track alias is seen.
+ 	* Used to avoid premature state updates.
+@@ -3063,7 +3067,10 @@
+ 		this.#requestStreams.clear();
+ 		this.#namespaceRequestIds.clear();
+ 		await Promise.allSettled(openStreams.map((requestStream) => requestStream.close()));
+-		if (!this.webTransport.closed) this.webTransport.close();
++		try {
++			this.webTransport?.close();
++		} catch {}
++		await this.webTransport?.closed?.catch(() => {});
+ 		if (this.onSessionTerminated) this.onSessionTerminated(new InternalError("MOQtailClient.disconnect", reason instanceof Error ? reason.message : String(reason)));
+ 	}
+ 	/**
+@@ -3284,17 +3291,27 @@
+ 		if (typeof requestId === "number") requestId = BigInt(requestId);
+ 		let cleanupData = null;
+ 		try {
+-			if (this.requests.has(requestId)) {
+-				const subscription = this.requests.get(requestId);
+-				if (subscription instanceof SubscribeRequest) {
+-					const trackAlias = this.subscriptionAliasMap.get(requestId);
+-					cleanupData = {
+-						requestId,
+-						trackAlias,
+-						subscription
++			const subscription = this.requests.get(requestId);
++			if (subscription instanceof SubscribeRequest) {
++				const trackAlias = this.subscriptionAliasMap.get(requestId);
++				cleanupData = {
++					requestId,
++					trackAlias,
++					subscription
++				};
++				await this.#resetRequestStream(requestId, 1);
++				subscription.unsubscribe();
++			} else {
++				for (const [trackAlias, pushed] of this.subscriptions) {
++					if (pushed.publishedRequestId !== requestId) continue;
++					cleanupData = {
++						requestId: pushed.requestId,
++						trackAlias,
++						subscription: pushed
+ 					};
+-					await this.#resetRequestStream(requestId, 1);
+-					subscription.unsubscribe();
++					await pushed.requestStream?.reset(1);
++					pushed.isCanceled = true;
++					break;
+ 				}
+ 			}
+ 		} catch (error) {
+@@ -3302,9 +3319,18 @@
+ 			throw error;
+ 		} finally {
+ 			if (cleanupData) {
++				cleanupData.subscription.isCanceled = true;
++				try {
++					cleanupData.subscription.controller?.close();
++				} catch {}
+ 				this.requests.delete(cleanupData.requestId);
+-				this.subscriptions.delete(cleanupData.trackAlias);
+-				this.aliasFullTrackNameMap.delete(cleanupData.trackAlias);
++				if (cleanupData.trackAlias !== void 0) {
++					this.retiredTrackAliases.add(cleanupData.trackAlias);
++					if (this.retiredTrackAliases.size > 1024) this.retiredTrackAliases.delete(this.retiredTrackAliases.values().next().value);
++					this.subscriptions.delete(cleanupData.trackAlias);
++					this.aliasFullTrackNameMap.delete(cleanupData.trackAlias);
++				}
++				this.subscriptionAliasMap.delete(cleanupData.requestId);
+ 				this.requestIdMap.removeMappingByRequestId(cleanupData.requestId);
+ 			}
+ 		}
+@@ -3671,7 +3697,7 @@
+ 	* * @param msg - The incoming Publish control message
+ 	* @returns - A stream of MoqtObjects being pushed by the publisher
+ 	*/
+-	acceptPushedTrack(msg) {
++	acceptPushedTrack(msg, requestStream) {
+ 		this.#ensureActive();
+ 		let streamController;
+ 		const stream = new ReadableStream({ start(c) {
+@@ -3682,6 +3708,9 @@
+ 		this.aliasFullTrackNameMap.set(msg.trackAlias, msg.fullTrackName);
+ 		const receiver = {
+ 			requestId: msg.requestId,
++			publishedRequestId: msg.requestId,
++			requestStream,
++			isCanceled: false,
+ 			streamsAccepted: 0,
+ 			largestLocation: void 0,
+ 			controller: streamController
+@@ -4060,7 +4089,7 @@
+ 				await handler(this, msg);
+ 			}
+ 		} catch (error) {
+-			this.disconnect();
++			await this.disconnect(error);
+ 			throw error;
+ 		}
+ 	}
+@@ -4194,6 +4223,8 @@
+ 					}
+ 				}
+ 				if (subscription) {
++					const fullTrackName = this.aliasFullTrackNameMap.get(header.trackAlias);
++					if (!fullTrackName) throw new ProtocolViolationError("MOQtailClient", "No full track name for received track alias");
+ 					subscription.streamsAccepted++;
+ 					let firstObjectId = null;
+ 					let subgroupTimeoutId;
+@@ -4202,8 +4233,16 @@
+ 						reader.cancel(streamResetReason(2)).catch(() => {});
+ 					}, effectiveDiscardPolicy.subgroupReceiveTimeout);
+ 					try {
++						if (subscription.isCanceled) {
++							await reader.cancel(streamResetReason(1)).catch(() => {});
++							return;
++						}
+ 						while (true) {
+ 							const { done, value: nextObject } = await reader.read();
++							if (subscription.isCanceled) {
++								await reader.cancel(streamResetReason(1)).catch(() => {});
++								break;
++							}
+ 							if (done) break;
+ 							if (nextObject) {
+ 								if (nextObject instanceof SubgroupObject) {
+@@ -4212,8 +4251,6 @@
+ 									if (SubgroupHeaderType.isSubgroupIdZero(header.type)) subgroupId = 0n;
+ 									else if (SubgroupHeaderType.isSubgroupIdFirstObjectId(header.type)) subgroupId = firstObjectId ?? null;
+ 									else if (SubgroupHeaderType.hasExplicitSubgroupId(header.type)) subgroupId = header.subgroupId ?? null;
+-									const fullTrackName = this.aliasFullTrackNameMap.get(header.trackAlias);
+-									if (!fullTrackName) throw new ProtocolViolationError("MOQtailClient", "No full track name for received track alias");
+ 									const moqtObject = MoqtObject.fromSubgroupObject(nextObject, header.groupId, header.publisherPriority, subgroupId, fullTrackName);
+ 									if (!subscription.largestLocation) subscription.largestLocation = moqtObject.location;
+ 									if (subscription.largestLocation.compare(moqtObject.location) == -1) subscription.largestLocation = moqtObject.location;
+@@ -4223,16 +4260,25 @@
+ 								throw new ProtocolViolationError("MOQtailClient", "Received fetch object after subgroup header");
+ 							}
+ 						}
++					} catch (error) {
++						if (!subscription.isCanceled) throw error;
+ 					} finally {
+ 						if (subgroupTimeoutId !== void 0) clearTimeout(subgroupTimeoutId);
++						reader.releaseLock();
+ 					}
+-					if (subscription.expectedStreams && subscription.expectedStreams === subscription.streamsAccepted) {
++					if (!subscription.isCanceled && subscription.expectedStreams && subscription.expectedStreams === subscription.streamsAccepted) {
+ 						subscription.controller?.close();
+ 						this.subscriptions.delete(header.trackAlias);
+ 						this.requests.delete(subscription.requestId);
+ 					}
+ 					return;
+ 				}
++				if (this.retiredTrackAliases.has(header.trackAlias)) {
++					await reader.cancel(streamResetReason(1)).catch(() => {});
++					reader.releaseLock();
++					return;
++				}
++				reader.releaseLock();
+ 				throw new ProtocolViolationError("MOQtailClient", "No subscription for received track alias");
+ 			}
+ 		} catch (error) {
+diff --git a/dist/client-DahXR3l4.cjs b/dist/client-DahXR3l4.cjs
+--- a/dist/client-DahXR3l4.cjs
++++ b/dist/client-DahXR3l4.cjs
+@@ -1043,13 +1043,16 @@
+ 	client.aliasFullTrackNameMap.set(msg.trackAlias, msg.fullTrackName);
+ 	const receiver = {
+ 		requestId: localPseudoRequestId,
++		publishedRequestId: msg.requestId,
++		requestStream: stream,
++		isCanceled: false,
+ 		streamsAccepted: 0,
+ 		largestLocation: void 0,
+ 		controller: streamController
+ 	};
+ 	client.subscriptions.set(msg.trackAlias, receiver);
+-	if (client.onPeerPublish) client.onPeerPublish(msg, objects);
+-	await stream.send(new require_model.RequestOk());
++	if (client.onPeerPublish) await client.onPeerPublish(msg, objects, stream);
++	else await stream.send(new require_model.RequestOk());
+ };
+ //#endregion
+ //#region src/client/handler/publish_blocked.ts
+@@ -2525,6 +2528,7 @@
+ 	* Maps track aliases to full track names for quick resolution during data handling.
+ 	*/
+ 	aliasFullTrackNameMap = /* @__PURE__ */ new Map();
++	retiredTrackAliases = /* @__PURE__ */ new Set();
+ 	/**
+ 	* Pending state updates keyed by requestId and applied once a new track alias is seen.
+ 	* Used to avoid premature state updates.
+@@ -3063,7 +3067,10 @@
+ 		this.#requestStreams.clear();
+ 		this.#namespaceRequestIds.clear();
+ 		await Promise.allSettled(openStreams.map((requestStream) => requestStream.close()));
+-		if (!this.webTransport.closed) this.webTransport.close();
++		try {
++			this.webTransport?.close();
++		} catch {}
++		await this.webTransport?.closed?.catch(() => {});
+ 		if (this.onSessionTerminated) this.onSessionTerminated(new require_model.InternalError("MOQtailClient.disconnect", reason instanceof Error ? reason.message : String(reason)));
+ 	}
+ 	/**
+@@ -3284,17 +3291,27 @@
+ 		if (typeof requestId === "number") requestId = BigInt(requestId);
+ 		let cleanupData = null;
+ 		try {
+-			if (this.requests.has(requestId)) {
+-				const subscription = this.requests.get(requestId);
+-				if (subscription instanceof SubscribeRequest) {
+-					const trackAlias = this.subscriptionAliasMap.get(requestId);
+-					cleanupData = {
+-						requestId,
+-						trackAlias,
+-						subscription
++			const subscription = this.requests.get(requestId);
++			if (subscription instanceof SubscribeRequest) {
++				const trackAlias = this.subscriptionAliasMap.get(requestId);
++				cleanupData = {
++					requestId,
++					trackAlias,
++					subscription
++				};
++				await this.#resetRequestStream(requestId, 1);
++				subscription.unsubscribe();
++			} else {
++				for (const [trackAlias, pushed] of this.subscriptions) {
++					if (pushed.publishedRequestId !== requestId) continue;
++					cleanupData = {
++						requestId: pushed.requestId,
++						trackAlias,
++						subscription: pushed
+ 					};
+-					await this.#resetRequestStream(requestId, 1);
+-					subscription.unsubscribe();
++					await pushed.requestStream?.reset(1);
++					pushed.isCanceled = true;
++					break;
+ 				}
+ 			}
+ 		} catch (error) {
+@@ -3302,9 +3319,18 @@
+ 			throw error;
+ 		} finally {
+ 			if (cleanupData) {
++				cleanupData.subscription.isCanceled = true;
++				try {
++					cleanupData.subscription.controller?.close();
++				} catch {}
+ 				this.requests.delete(cleanupData.requestId);
+-				this.subscriptions.delete(cleanupData.trackAlias);
+-				this.aliasFullTrackNameMap.delete(cleanupData.trackAlias);
++				if (cleanupData.trackAlias !== void 0) {
++					this.retiredTrackAliases.add(cleanupData.trackAlias);
++					if (this.retiredTrackAliases.size > 1024) this.retiredTrackAliases.delete(this.retiredTrackAliases.values().next().value);
++					this.subscriptions.delete(cleanupData.trackAlias);
++					this.aliasFullTrackNameMap.delete(cleanupData.trackAlias);
++				}
++				this.subscriptionAliasMap.delete(cleanupData.requestId);
+ 				this.requestIdMap.removeMappingByRequestId(cleanupData.requestId);
+ 			}
+ 		}
+@@ -3671,7 +3697,7 @@
+ 	* * @param msg - The incoming Publish control message
+ 	* @returns - A stream of MoqtObjects being pushed by the publisher
+ 	*/
+-	acceptPushedTrack(msg) {
++	acceptPushedTrack(msg, requestStream) {
+ 		this.#ensureActive();
+ 		let streamController;
+ 		const stream = new ReadableStream({ start(c) {
+@@ -3682,6 +3708,9 @@
+ 		this.aliasFullTrackNameMap.set(msg.trackAlias, msg.fullTrackName);
+ 		const receiver = {
+ 			requestId: msg.requestId,
++			publishedRequestId: msg.requestId,
++			requestStream,
++			isCanceled: false,
+ 			streamsAccepted: 0,
+ 			largestLocation: void 0,
+ 			controller: streamController
+@@ -4060,7 +4089,7 @@
+ 				await handler(this, msg);
+ 			}
+ 		} catch (error) {
+-			this.disconnect();
++			await this.disconnect(error);
+ 			throw error;
+ 		}
+ 	}
+@@ -4194,6 +4223,8 @@
+ 					}
+ 				}
+ 				if (subscription) {
++					const fullTrackName = this.aliasFullTrackNameMap.get(header.trackAlias);
++					if (!fullTrackName) throw new require_model.ProtocolViolationError("MOQtailClient", "No full track name for received track alias");
+ 					subscription.streamsAccepted++;
+ 					let firstObjectId = null;
+ 					let subgroupTimeoutId;
+@@ -4202,8 +4233,16 @@
+ 						reader.cancel(streamResetReason(2)).catch(() => {});
+ 					}, effectiveDiscardPolicy.subgroupReceiveTimeout);
+ 					try {
++						if (subscription.isCanceled) {
++							await reader.cancel(streamResetReason(1)).catch(() => {});
++							return;
++						}
+ 						while (true) {
+ 							const { done, value: nextObject } = await reader.read();
++							if (subscription.isCanceled) {
++								await reader.cancel(streamResetReason(1)).catch(() => {});
++								break;
++							}
+ 							if (done) break;
+ 							if (nextObject) {
+ 								if (nextObject instanceof require_model.SubgroupObject) {
+@@ -4212,8 +4251,6 @@
+ 									if (require_model.SubgroupHeaderType.isSubgroupIdZero(header.type)) subgroupId = 0n;
+ 									else if (require_model.SubgroupHeaderType.isSubgroupIdFirstObjectId(header.type)) subgroupId = firstObjectId ?? null;
+ 									else if (require_model.SubgroupHeaderType.hasExplicitSubgroupId(header.type)) subgroupId = header.subgroupId ?? null;
+-									const fullTrackName = this.aliasFullTrackNameMap.get(header.trackAlias);
+-									if (!fullTrackName) throw new require_model.ProtocolViolationError("MOQtailClient", "No full track name for received track alias");
+ 									const moqtObject = require_model.MoqtObject.fromSubgroupObject(nextObject, header.groupId, header.publisherPriority, subgroupId, fullTrackName);
+ 									if (!subscription.largestLocation) subscription.largestLocation = moqtObject.location;
+ 									if (subscription.largestLocation.compare(moqtObject.location) == -1) subscription.largestLocation = moqtObject.location;
+@@ -4223,16 +4260,25 @@
+ 								throw new require_model.ProtocolViolationError("MOQtailClient", "Received fetch object after subgroup header");
+ 							}
+ 						}
++					} catch (error) {
++						if (!subscription.isCanceled) throw error;
+ 					} finally {
+ 						if (subgroupTimeoutId !== void 0) clearTimeout(subgroupTimeoutId);
++						reader.releaseLock();
+ 					}
+-					if (subscription.expectedStreams && subscription.expectedStreams === subscription.streamsAccepted) {
++					if (!subscription.isCanceled && subscription.expectedStreams && subscription.expectedStreams === subscription.streamsAccepted) {
+ 						subscription.controller?.close();
+ 						this.subscriptions.delete(header.trackAlias);
+ 						this.requests.delete(subscription.requestId);
+ 					}
+ 					return;
+ 				}
++				if (this.retiredTrackAliases.has(header.trackAlias)) {
++					await reader.cancel(streamResetReason(1)).catch(() => {});
++					reader.releaseLock();
++					return;
++				}
++				reader.releaseLock();
+ 				throw new require_model.ProtocolViolationError("MOQtailClient", "No subscription for received track alias");
+ 			}
+ 		} catch (error) {
+diff --git a/dist/client.d.cts b/dist/client.d.cts
+--- a/dist/client.d.cts
++++ b/dist/client.d.cts
+@@ -912,6 +912,7 @@
+    * Maps track aliases to full track names for quick resolution during data handling.
+    */
+   readonly aliasFullTrackNameMap: Map<bigint, FullTrackName>;
++  readonly retiredTrackAliases: Set<bigint>;
+   /**
+    * Pending state updates keyed by requestId and applied once a new track alias is seen.
+    * Used to avoid premature state updates.
+@@ -991,7 +992,7 @@
+   /** Invoked after enqueuing each outbound datagram object/status. */
+   onDatagramSent?: (data: Datagram) => void;
+   /** Fired when an inbound PUBLISH control message is received. */
+-  onPeerPublish?: (msg: Publish, stream: ReadableStream<MoqtObject>) => void;
++  onPeerPublish?: (msg: Publish, stream: ReadableStream<MoqtObject>, requestStream?: RequestStream) => void | Promise<void>;
+   /**
+    * Fired when an inbound PUBLISH_DONE control message is received. The message names
+    * no request of its own, so `requestId` is the request the stream it arrived on
+@@ -1539,7 +1540,7 @@
+    * * @param msg - The incoming Publish control message
+    * @returns - A stream of MoqtObjects being pushed by the publisher
+    */
+-  acceptPushedTrack(msg: Publish): ReadableStream<MoqtObject>;
++  acceptPushedTrack(msg: Publish, requestStream?: RequestStream): ReadableStream<MoqtObject>;
+   /**
+    * Declare (publish) a track namespace to the peer so subscribers using matching prefixes (via {@link MOQtailClient.subscribeNamespace})
+    * can discover and begin subscribing/fetching its tracks.
+diff --git a/dist/client.d.mts b/dist/client.d.mts
+--- a/dist/client.d.mts
++++ b/dist/client.d.mts
+@@ -912,6 +912,7 @@
+    * Maps track aliases to full track names for quick resolution during data handling.
+    */
+   readonly aliasFullTrackNameMap: Map<bigint, FullTrackName>;
++  readonly retiredTrackAliases: Set<bigint>;
+   /**
+    * Pending state updates keyed by requestId and applied once a new track alias is seen.
+    * Used to avoid premature state updates.
+@@ -991,7 +992,7 @@
+   /** Invoked after enqueuing each outbound datagram object/status. */
+   onDatagramSent?: (data: Datagram) => void;
+   /** Fired when an inbound PUBLISH control message is received. */
+-  onPeerPublish?: (msg: Publish, stream: ReadableStream<MoqtObject>) => void;
++  onPeerPublish?: (msg: Publish, stream: ReadableStream<MoqtObject>, requestStream?: RequestStream) => void | Promise<void>;
+   /**
+    * Fired when an inbound PUBLISH_DONE control message is received. The message names
+    * no request of its own, so `requestId` is the request the stream it arrived on
+@@ -1539,7 +1540,7 @@
+    * * @param msg - The incoming Publish control message
+    * @returns - A stream of MoqtObjects being pushed by the publisher
+    */
+-  acceptPushedTrack(msg: Publish): ReadableStream<MoqtObject>;
++  acceptPushedTrack(msg: Publish, requestStream?: RequestStream): ReadableStream<MoqtObject>;
+   /**
+    * Declare (publish) a track namespace to the peer so subscribers using matching prefixes (via {@link MOQtailClient.subscribeNamespace})
+    * can discover and begin subscribing/fetching its tracks.

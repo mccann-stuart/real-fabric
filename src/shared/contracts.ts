@@ -10,12 +10,12 @@ export const MOQT_DRAFTS = ["14", "16", "18", "20"] as const;
 export type MoqDraft = (typeof MOQT_DRAFTS)[number];
 
 /**
- * The Gate 1 target. Draft 20 has no deployed relay endpoint (§2.1), so the
- * release plan pins the milestone at the operational Cloudflare draft-16
- * endpoint instead. Moving to 20 is a configuration change and an adapter
+ * The pinned MOQT draft target. Draft 20 has no deployed Cloudflare relay
+ * endpoint (§2.1), so the build pins the operational Cloudflare draft-18
+ * endpoint instead. Moving drafts is a configuration change and an adapter
  * registry entry, not a room, UI or audio change.
  */
-export const PINNED_MOQT_DRAFT: MoqDraft = "16";
+export const PINNED_MOQT_DRAFT: MoqDraft = "18";
 
 export function asMoqDraft(value: string): MoqDraft | null {
   return (MOQT_DRAFTS as readonly string[]).includes(value) ? (value as MoqDraft) : null;

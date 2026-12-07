@@ -9,7 +9,7 @@ import {
 const healthyRelay: HealthReport = {
   ok: true,
   service: "real-fabric",
-  draft: "16",
+  draft: "18",
   relayEndpoint: "https://relay.example.com",
   relayEndpointName: "example-relay",
   relayCredentialConfigured: true,
@@ -73,7 +73,7 @@ describe("Capabilities Evaluation", () => {
     const mockHealth: HealthReport = {
       ok: true,
       service: "real-fabric",
-      draft: "16",
+      draft: "18",
       relayEndpoint: null,
       relayEndpointName: null,
       relayCredentialConfigured: true,
@@ -94,7 +94,7 @@ describe("Capabilities Evaluation", () => {
     const mockHealth: HealthReport = {
       ok: true,
       service: "real-fabric",
-      draft: "16",
+      draft: "18",
       relayEndpoint: "https://relay.example.com",
       relayEndpointName: "example-relay",
       relayCredentialConfigured: false,

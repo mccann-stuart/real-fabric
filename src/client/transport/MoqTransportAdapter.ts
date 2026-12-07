@@ -1,5 +1,4 @@
 import {
-  ClientSetup,
   FilterType,
   FullTrackName,
   GroupOrder,
@@ -9,13 +8,14 @@ import {
   MoqtObject,
   ObjectForwardingPreference,
   type Publish,
-  PublishOk,
   ReasonPhrase,
   RequestError,
   RequestErrorCode,
-  ServerSetup,
-  SetupParameter,
-  SetupParameters,
+  RequestOk,
+  type RequestStream,
+  Setup,
+  SetupOption,
+  SetupOptions,
   SUPPORTED_VERSIONS,
   Tuple,
 } from "moqtail";
@@ -23,14 +23,14 @@ import type { MoqDraft } from "../../shared/contracts";
 
 /**
  * The MOQT boundary (AGENTS.md). Every draft constant, wire version, ALPN
- * identifier and setup-parameter decision in the build lives in this file. The
+ * identifier and setup-option decision in the build lives in this file. The
  * room service, UI, telemetry and audio pipeline depend on the interface below
- * and never on `moqtail` directly, so moving from draft 16 to draft 20 is an
- * entry in `DRAFT_REGISTRY` plus a configuration change.
+ * and never on `moqtail` directly, so moving between drafts is an entry in
+ * `DRAFT_REGISTRY` plus a configuration change.
  *
- * §11.2 milestone 1: the pinned client library frames draft 16, which is what
- * the operational Cloudflare isolated relays serve. A draft the library cannot
- * frame is refused by name — never downgraded to one it can.
+ * The pinned client library frames draft 18, which operational Cloudflare
+ * isolated relays serve. A draft the library cannot frame is refused by name
+ * — never downgraded to one it can.
  */
 
 export interface TrackAddress {
@@ -55,19 +55,19 @@ interface DraftProfile {
 const DRAFT_REGISTRY: Record<MoqDraft, DraftProfile> = {
   "14": {
     wireVersion: "moqt-14",
-    note: "Cloudflare isolated relays still serve draft 14 alongside draft 16.",
+    note: "Legacy Cloudflare relay draft. The pinned client library does not frame it.",
   },
   "16": {
     wireVersion: "moqt-16",
-    note: "Gate 1 target: operational on Cloudflare isolated relays and on moq-rs.",
+    note: "Previous Cloudflare isolated relay target. The pinned client library does not frame it.",
   },
   "18": {
     wireVersion: "moqt-18",
-    note: "Served by moq-rs. The pinned client library does not frame it.",
+    note: "Current target: operational on Cloudflare isolated relays and on moq-rs.",
   },
   "20": {
     wireVersion: "moqt-20",
-    note: "No deployed relay endpoint (§2.1). Add the library version that frames it, then repoint configuration.",
+    note: "No deployed Cloudflare relay endpoint (§2.1). Add the library version that frames it, then repoint configuration.",
   },
 };
 
@@ -78,16 +78,13 @@ const DRAFT_REGISTRY: Record<MoqDraft, DraftProfile> = {
  */
 const FRAMED_WIRE_VERSIONS: readonly string[] = SUPPORTED_VERSIONS;
 
-/** Advertised in CLIENT_SETUP. Bounds how many requests the relay must track. */
-const CLIENT_MAX_REQUEST_ID = 1024;
-
 export function draftsFramedByClient(): MoqDraft[] {
   return (Object.keys(DRAFT_REGISTRY) as MoqDraft[]).filter((draft) =>
     FRAMED_WIRE_VERSIONS.includes(DRAFT_REGISTRY[draft].wireVersion),
   );
 }
 
-/** One CLIENT_SETUP or SERVER_SETUP parameter, rendered for the inspector. */
+/** One client or server SETUP option, rendered for the inspector. */
 export interface SetupParameterRecord {
   name: string;
   value: string;
@@ -106,7 +103,7 @@ export interface MoqNegotiation {
   endpointName: string;
   clientSetup: SetupParameterRecord[];
   serverSetup: SetupParameterRecord[];
-  /** Requests the relay will accept. Zero would mean it grants nothing. */
+  /** Null on draft 18+, which replaced MAX_REQUEST_ID with QUIC stream limits. */
   maxRequestId: number | null;
   transportReliability: MoqSessionStats["transportReliability"];
   congestionControl: MoqSessionStats["congestionControl"];
@@ -133,7 +130,7 @@ export interface MoqSessionStats {
   transportRttVariationMs: number | "Not exposed";
   transportReliability: "supports-unreliable" | "reliable-only" | "pending" | "Not exposed";
   congestionControl: "low-latency" | "throughput" | "default" | "Not exposed";
-  /** Null until CLIENT_SETUP and SERVER_SETUP have both been validated. */
+  /** Null until client and server SETUP have both been validated. */
   negotiation: MoqNegotiation | null;
 }
 
@@ -273,10 +270,10 @@ export class MoqTransportAdapter {
         `The pinned MOQT client frames ${FRAMED_WIRE_VERSIONS.join(", ") || "no draft"}, and cannot frame draft ${draft} (${profile.wireVersion}). ${profile.note} No downgrade was attempted.`,
       );
     }
-    // MOQtail 0.12.1 appends every supported version to WebTransport's
-    // `protocols` option. Refuse a future multi-version library until the
-    // adapter can select exactly one version; otherwise the relay could choose
-    // a draft the room did not request.
+    // MOQtail appends every supported version to WebTransport's `protocols`
+    // option. Refuse a future multi-version library until the adapter can
+    // select exactly one version; otherwise the relay could choose a draft the
+    // room did not request.
     if (FRAMED_WIRE_VERSIONS.length !== 1 || FRAMED_WIRE_VERSIONS[0] !== profile.wireVersion) {
       throw new MoqTransportError(
         "draft_mismatch",
@@ -315,19 +312,19 @@ export class MoqTransportAdapter {
 
     // Captured during `MOQtailClient.new`, which performs the handshake before
     // it resolves, so these must be in scope before the call.
-    let clientSetup: Parameters<typeof SetupParameters.fromKeyValuePairs>[0] | null = null;
+    let clientSetup: Parameters<typeof SetupOptions.fromKeyValuePairs>[0] | null = null;
     let serverSetupObserved = false;
 
     try {
       this.client = await MOQtailClient.new({
-        // Cloudflare's draft-16 relay authenticates the WebTransport session
+        // Cloudflare's draft-18 relay authenticates the WebTransport session
         // with a provisioned token in the URL path. The URL exists only for
         // this constructor call and every error is redacted below.
         url: credentialUrl(endpoint, credential),
         // MOQtail appends its pinned SUPPORTED_VERSIONS itself. Supplying the
-        // same version here produced ["moqt-16", "moqt-16"], which Chrome
+        // same version here produced duplicate ALPN tokens, which Chrome
         // rejects before a WebTransport handshake.
-        setupParameters: new SetupParameters().addMaxRequestId(CLIENT_MAX_REQUEST_ID),
+        setupOptions: new SetupOptions(),
         transportOptions: {
           // W3C WebTransport: require a UDP-capable first hop so Safari cannot
           // carry this MOQT session over the HTTP/2/TCP reliable-only mode.
@@ -337,10 +334,10 @@ export class MoqTransportAdapter {
         enableDatagrams: false,
         callbacks: {
           onMessageSent: (message) => {
-            if (message instanceof ClientSetup) clientSetup = message.setupParameters;
+            if (message instanceof Setup) clientSetup = message.setupOptions;
           },
           onMessageReceived: (message) => {
-            if (message instanceof ServerSetup) serverSetupObserved = true;
+            if (message instanceof Setup) serverSetupObserved = true;
           },
           onSessionTerminated: (reason) => {
             if (
@@ -376,13 +373,11 @@ export class MoqTransportAdapter {
       // RoomSession only learns that its ordinary subscription set should be
       // reconciled; it never depends on MOQtail's wire types.
       this.client.onPeerNamespace = () => this.callbacks.onNamespacePublished?.();
-      // SUBSCRIBE_NAMESPACE defaults to requesting pushed publications as
-      // well as namespace announcements. MOQtail exposes the incoming PUBLISH
-      // to its caller but deliberately does not decide whether to accept it.
-      // Make that decision here, inside the draft boundary, and retain the
-      // stream for the existing subscribe() API.
-      this.client.onPeerPublish = (message, stream) => {
-        void this.handlePeerPublish(message, stream).catch((error: unknown) => {
+      // A peer-initiated PUBLISH arrives on its own bidirectional request
+      // stream in draft 18. Decide whether to accept it inside the draft
+      // boundary and retain the object stream for the existing subscribe() API.
+      this.client.onPeerPublish = (message, stream, requestStream) =>
+        this.handlePeerPublish(message, stream, requestStream).catch((error: unknown) => {
           this.callbacks.onUnexpectedTermination?.(
             new MoqTransportError(
               "relay_unavailable",
@@ -390,7 +385,6 @@ export class MoqTransportAdapter {
             ),
           );
         });
-      };
     } catch (error) {
       this.stats = { ...this.stats, state: "failed" };
       throw new MoqTransportError(
@@ -440,17 +434,17 @@ export class MoqTransportAdapter {
   }
 
   /**
-   * §11.2 deliverable two: CLIENT_SETUP and SERVER_SETUP parameter validation.
+   * §11.2 deliverable two: client and server SETUP validation.
    *
-   * The relay must have sent SERVER_SETUP, and must have granted a request
-   * budget — a zero budget means it accepted the session and will refuse every
-   * subscription, which would otherwise present as silent dead air.
+   * Draft 18 replaces CLIENT_SETUP/SERVER_SETUP with unified SETUP messages on
+   * unidirectional control streams and removes MAX_REQUEST_ID in favour of
+   * QUIC stream flow control. The relay must still have sent its SETUP.
    */
   private validateHandshake(input: {
     draft: MoqDraft;
     profile: DraftProfile;
     endpointName: string;
-    clientSetup: Parameters<typeof SetupParameters.fromKeyValuePairs>[0] | null;
+    clientSetup: Parameters<typeof SetupOptions.fromKeyValuePairs>[0] | null;
     serverSetupObserved: boolean;
     credential: string;
   }): MoqNegotiation {
@@ -462,19 +456,7 @@ export class MoqTransportAdapter {
     if (!input.serverSetupObserved || !serverSetup) {
       throw new MoqTransportError(
         "protocol_error",
-        `'${input.endpointName}' completed the WebTransport session but sent no SERVER_SETUP, so draft ${input.draft} was never agreed.`,
-      );
-    }
-
-    const serverParameters = SetupParameters.fromKeyValuePairs(serverSetup.setupParameters);
-    const maxRequestId = serverParameters.find((parameter) =>
-      SetupParameter.isMaxRequestId(parameter),
-    );
-    const budget = maxRequestId ? Number(maxRequestId.maxId) : null;
-    if (budget !== null && budget <= 0) {
-      throw new MoqTransportError(
-        "protocol_error",
-        `'${input.endpointName}' granted a MAX_REQUEST_ID of ${budget}, so it would refuse every publication and subscription on draft ${input.draft}.`,
+        `'${input.endpointName}' completed the WebTransport session but sent no SETUP, so draft ${input.draft} was never agreed.`,
       );
     }
 
@@ -487,8 +469,8 @@ export class MoqTransportAdapter {
       alpnOffered: [...FRAMED_WIRE_VERSIONS],
       endpointName: input.endpointName,
       clientSetup: describeParameters(input.clientSetup ?? [], input.credential),
-      serverSetup: describeParameters(serverSetup.setupParameters, input.credential),
-      maxRequestId: budget,
+      serverSetup: describeParameters(serverSetup.setupOptions, input.credential),
+      maxRequestId: null,
       transportReliability: this.stats.transportReliability,
       congestionControl: this.stats.congestionControl,
       negotiatedAt: Date.now(),
@@ -557,11 +539,10 @@ export class MoqTransportAdapter {
       publisherPriority: 0,
       trackAlias,
     });
-    // Cloudflare's draft-16 feature matrix exposes PUBLISH/PUBLISH_OK but not
-    // PUBLISH_NAMESPACE. The track's full namespace is already carried by
-    // PUBLISH, so sending the unsupported namespace request first can prevent
-    // a credential that is otherwise allowed to publish from ever reaching
-    // the supported request.
+    // Publish the track directly with PUBLISH/REQUEST_OK rather than sending a
+    // separate PUBLISH_NAMESPACE first. The track's full namespace is already
+    // carried by PUBLISH, so this avoids failing before reaching the supported
+    // request.
     const requestedAt = monotonicNow();
     const result = await client.publish(fullName, true, trackAlias);
     this.stats = { ...this.stats, publishSetupMs: monotonicNow() - requestedAt };
@@ -647,22 +628,27 @@ export class MoqTransportAdapter {
   private async handlePeerPublish(
     message: Publish,
     stream: ReadableStream<MoqtObject>,
+    requestStream?: RequestStream,
   ): Promise<void> {
     const client = this.requireClient();
     const track = trackAddress(message.fullTrackName);
     const key = trackKey(track);
+    if (!requestStream) {
+      await stream.cancel("missing request stream").catch(() => undefined);
+      this.discardPeerPublish(client, message);
+      throw new MoqTransportError(
+        "protocol_error",
+        "Incoming PUBLISH arrived without a bidirectional request stream.",
+      );
+    }
     const accepted = this.callbacks.shouldAcceptPublishedTrack?.(track) ?? true;
 
     if (!accepted) {
       try {
-        await client.controlStream.send(
-          new RequestError(
-            message.requestId,
-            RequestErrorCode.Uninterested,
-            0n,
-            new ReasonPhrase("uninterested"),
-          ),
+        await requestStream.send(
+          new RequestError(RequestErrorCode.Uninterested, 0n, new ReasonPhrase("uninterested")),
         );
+        await requestStream.close().catch(() => undefined);
       } finally {
         await stream.cancel("publication not selected").catch(() => undefined);
         this.discardPeerPublish(client, message);
@@ -672,14 +658,14 @@ export class MoqTransportAdapter {
 
     if (this.subscriptions.has(key) || this.pushedSubscriptions.has(key)) {
       try {
-        await client.controlStream.send(
+        await requestStream.send(
           new RequestError(
-            message.requestId,
             RequestErrorCode.DuplicateSubscription,
             0n,
             new ReasonPhrase("duplicate subscription"),
           ),
         );
+        await requestStream.close().catch(() => undefined);
       } finally {
         await stream.cancel("duplicate publication").catch(() => undefined);
         this.discardPeerPublish(client, message);
@@ -689,7 +675,7 @@ export class MoqTransportAdapter {
 
     this.pushedSubscriptions.set(key, { requestId: message.requestId, stream });
     try {
-      await client.controlStream.send(new PublishOk(message.requestId, []));
+      await requestStream.send(new RequestOk());
     } catch (error) {
       this.pushedSubscriptions.delete(key);
       await stream.cancel("publication acknowledgement failed").catch(() => undefined);
@@ -802,10 +788,10 @@ export class MoqTransportAdapter {
     this.pushedSubscriptions.clear();
     if (client) {
       await client.disconnect(reason).catch(() => undefined);
-      // MOQtail 0.12.1 checks `!webTransport.closed` before closing, but
+      // Unpatched MOQtail checks `!webTransport.closed` before closing, but
       // `closed` is a Promise and therefore always truthy. Close and await the
-      // underlying session here so the relay releases this publisher's track
-      // before Resume audio is allowed to create its replacement session.
+      // underlying session here as well so the relay releases this publisher's
+      // track before Resume audio is allowed to create its replacement session.
       try {
         client.webTransport.close();
       } catch {
@@ -959,7 +945,7 @@ function trackAddress(fullName: FullTrackName): TrackAddress {
 }
 
 /**
- * Cloudflare draft-16 authentication is carried in the WebTransport URL path.
+ * Cloudflare draft-18 authentication is carried in the WebTransport URL path.
  * This URL is never returned to the UI, retained in state or written to logs.
  */
 function credentialUrl(endpoint: string, credential: string): string {
@@ -987,25 +973,31 @@ function redactEndpoint(endpoint: string): string {
 }
 
 /**
- * AC-14: setup parameters are rendered for the inspector with the credential
+ * AC-14: setup options are rendered for the inspector with the credential
  * removed. An authorisation token is reported as present, never as its value.
  */
 function describeParameters(
-  pairs: Parameters<typeof SetupParameters.fromKeyValuePairs>[0],
+  pairs: Parameters<typeof SetupOptions.fromKeyValuePairs>[0],
   credential: string,
 ): SetupParameterRecord[] {
-  return SetupParameters.fromKeyValuePairs(pairs).map((parameter) => {
-    if (SetupParameter.isMaxRequestId(parameter)) {
-      return { name: "MAX_REQUEST_ID", value: String(parameter.maxId) };
+  return SetupOptions.fromKeyValuePairs(pairs).map((option) => {
+    if (SetupOption.isMaxAuthTokenCacheSize(option)) {
+      return { name: "MAX_AUTH_TOKEN_CACHE_SIZE", value: String(option.maxSize) };
     }
-    if (SetupParameter.isMaxAuthTokenCacheSize(parameter)) {
-      return { name: "MAX_AUTH_TOKEN_CACHE_SIZE", value: String(parameter.maxSize) };
+    if (SetupOption.isPath(option)) {
+      return { name: "PATH", value: redactCredential(option.moqtPath, credential) };
     }
-    if (SetupParameter.isPath(parameter)) {
-      return { name: "PATH", value: redactCredential(parameter.moqtPath, credential) };
-    }
-    if (SetupParameter.isAuthorizationToken(parameter)) {
+    if (SetupOption.isAuthorizationToken(option)) {
       return { name: "AUTHORIZATION_TOKEN", value: "present (redacted)" };
+    }
+    if (SetupOption.isAuthority(option)) {
+      return { name: "AUTHORITY", value: redactCredential(option.authority, credential) };
+    }
+    if (SetupOption.isMoqtImplementation(option)) {
+      return { name: "MOQT_IMPLEMENTATION", value: redactCredential(option.info, credential) };
+    }
+    if (SetupOption.isSstsAlgorithms(option)) {
+      return { name: "SSTS_ALGORITHMS", value: option.algorithms.map(String).join(",") };
     }
     return { name: "unrecognised parameter", value: "present" };
   });

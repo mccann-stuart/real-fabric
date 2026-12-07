@@ -559,7 +559,7 @@ export class RoomSession {
       this.log.record(
         "connect",
         negotiation
-          ? `MOQT draft ${negotiation.negotiatedDraft} (${negotiation.wireVersion}) established with ${negotiation.endpointName}; SERVER_SETUP validated`
+          ? `MOQT draft ${negotiation.negotiatedDraft} (${negotiation.wireVersion}) established with ${negotiation.endpointName}; server SETUP validated`
           : `MOQT draft ${room.transport.draft} session established`,
       );
       this.telemetry.record({ type: "transport_ready", value: this.transportReadyMsRaw() ?? 0 });

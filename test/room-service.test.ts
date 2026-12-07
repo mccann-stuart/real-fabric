@@ -79,8 +79,8 @@ describe("H1 — transport is never claimed before it is traced", () => {
     // §11.2: configured, so a real session is attempted on the pinned draft.
     expect(created.room.transport.availability).toBe("available");
     expect(created.room.transport.failure).toBeNull();
-    expect(created.room.transport.draft).toBe("16");
-    expect(created.room.transport.endpointName).toBe("draft-16.example.invalid");
+    expect(created.room.transport.draft).toBe("18");
+    expect(created.room.transport.endpointName).toBe("draft-18.example.invalid");
     // Gate 1 has not run, and the reason says so in as many words rather than
     // presenting a configured endpoint as a verified one.
     expect(created.room.transport.traceVerified).toBe(false);

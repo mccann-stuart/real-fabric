@@ -2,7 +2,7 @@ import type { RelayCredentialStatus } from "../shared/contracts";
 import { hasDangerousPrototypeKeys } from "./validation";
 
 /**
- * Cloudflare draft-16 accepts only tokens registered against an isolated relay.
+ * Cloudflare draft-18 accepts only tokens registered against an isolated relay.
  * It does not know how to validate application-signed claims, so the Worker
  * must return a provisioned Cloudflare token rather than inventing one.
  *

@@ -107,7 +107,7 @@ describe("Micro-UX & Accessibility Improvements", () => {
       transport: {
         endpoint: "https://relay.test",
         endpointName: "relay.test",
-        draft: "16",
+        draft: "18",
         availability: "available",
         reason: "Available",
         failure: null,
@@ -358,7 +358,7 @@ describe("Micro-UX & Accessibility Improvements", () => {
       transport: {
         endpoint: "https://relay.test",
         endpointName: "relay.test",
-        draft: "16",
+        draft: "18",
         availability: "available",
         reason: "Available",
         failure: null,

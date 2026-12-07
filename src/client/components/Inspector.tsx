@@ -297,7 +297,7 @@ function Signal({
           </dd>
         </div>
         <div>
-          <dt>SERVER_SETUP</dt>
+          <dt>Server SETUP</dt>
           <dd>
             {negotiation ? (
               <code>
@@ -309,7 +309,7 @@ function Signal({
               </code>
             ) : (
               <MeasurementValue
-                measurement={notExposed<string>("No SERVER_SETUP has been received.")}
+                measurement={notExposed<string>("No server SETUP has been received.")}
               />
             )}
           </dd>

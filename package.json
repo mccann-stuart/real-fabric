@@ -21,7 +21,7 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
-    "moqtail": "0.12.1",
+    "moqtail": "0.13.0",
     "react": "19.2.8",
     "react-dom": "19.2.8"
   },

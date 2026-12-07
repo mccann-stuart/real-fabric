@@ -6,7 +6,7 @@
  * Automates the Gate 1 verification requirements:
  * 1. Establishes live browser sessions over WebTransport and HTTP/3/QUIC against the configured relay.
  * 2. Connects independent MOQT publisher and subscriber.
- * 3. Negotiates MOQT CLIENT_SETUP and SERVER_SETUP.
+ * 3. Negotiates the MOQT SETUP handshake.
  * 4. Publishes a track and exchanges synthetic Opus audio frames.
  * 5. Verifies 100% frame delivery, correct sequence, and latency budgets.
  * 6. Captures and parses a full Chromium NetLog packet and frame trace.
@@ -31,8 +31,8 @@ const require = createRequire(path.join(ROOT_DIR, "package.json"));
 const { build } = await import(require.resolve("vite"));
 
 // Default Cloudflare isolated relay settings
-const DEFAULT_ENDPOINT = "https://draft-16.cloudflare.mediaoverquic.com";
-const DEFAULT_DRAFT = "16";
+const DEFAULT_ENDPOINT = "https://draft-18.cloudflare.mediaoverquic.com";
+const DEFAULT_DRAFT = "18";
 // Active valid credential from Cloudflare Worker or environment variable
 const DEFAULT_CREDENTIAL = process.env.MOQ_RELAY_TOKEN || "";
 
@@ -404,6 +404,14 @@ run();
     const chromePath =
       process.env.CHROME_BIN || "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
+    const quicOriginHost = (() => {
+      try {
+        return new URL(config.endpoint).host;
+      } catch {
+        return "draft-18.cloudflare.mediaoverquic.com";
+      }
+    })();
+
     const chrome = spawn(
       chromePath,
       [
@@ -413,7 +421,7 @@ run();
         `--user-data-dir=${path.join(tempDir, "chrome-profile")}`,
         `--log-net-log=${NETLOG_FILE}`,
         "--net-log-capture-mode=Everything",
-        "--origin-to-force-quic-on=draft-16.cloudflare.mediaoverquic.com:443",
+        `--origin-to-force-quic-on=${quicOriginHost}:443`,
         "http://127.0.0.1:9888/",
       ],
       { stdio: "ignore" },

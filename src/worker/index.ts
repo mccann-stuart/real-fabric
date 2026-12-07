@@ -317,7 +317,7 @@ async function handleRoomAction(
 }
 
 /**
- * Cloudflare draft-16 accepts tokens provisioned against the isolated relay.
+ * Cloudflare draft-18 accepts tokens provisioned against the isolated relay.
  *
  * The Worker returns the configured token only when an endpoint is also set
  * and the token passes the local structure and expiry checks.
