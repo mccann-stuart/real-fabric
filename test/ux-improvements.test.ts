@@ -675,6 +675,32 @@ describe("Micro-UX & Accessibility Improvements", () => {
     expect(html).toContain("Retry now");
   });
 
+  it("renders RoomPage unauthenticated join gate button with accessible labels", () => {
+    vi.stubGlobal("sessionStorage", {
+      getItem: () => null,
+      setItem: () => {},
+      removeItem: () => {},
+      clear: () => {},
+      length: 0,
+      key: () => null,
+    });
+    try {
+      const html = renderToStaticMarkup(
+        React.createElement(RoomPage, {
+          code: "TEST1234",
+          configuration: TEST_CONFIGURATION,
+          navigate: () => {},
+        }),
+      );
+
+      expect(html).toContain('aria-label="Join room TEST1234"');
+      expect(html).toContain('title="Join room TEST1234"');
+      expect(html).toContain("Join room");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("renders PreflightPage test microphone button with default text", () => {
     const html = renderToStaticMarkup(
       React.createElement(PreflightPage, {

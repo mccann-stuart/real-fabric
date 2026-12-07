@@ -223,6 +223,8 @@ export function RoomPage({
         <button
           className="button button--primary"
           type="button"
+          aria-label={`Join room ${code}`}
+          title={`Join room ${code}`}
           onClick={() => navigate(`/?room=${code}`)}
         >
           Join room
