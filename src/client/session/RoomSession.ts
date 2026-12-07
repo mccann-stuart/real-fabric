@@ -1765,9 +1765,12 @@ export class RoomSession {
 
     this.listeningAisByHuman.clear();
     for (const [humanId, aiMap] of this.hearsMeByHumanAndAi) {
+      if (this.participantsById.get(humanId)?.role !== "human") continue;
       const listeningAis: string[] = [];
       for (const [aiId, hearsMe] of aiMap) {
-        if (hearsMe) listeningAis.push(aiId);
+        if (hearsMe && this.participantsById.get(aiId)?.role === "ai") {
+          listeningAis.push(aiId);
+        }
       }
       if (listeningAis.length > 0) {
         this.listeningAisByHuman.set(humanId, listeningAis);

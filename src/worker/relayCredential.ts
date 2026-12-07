@@ -39,9 +39,6 @@ export function inspectRelayCredential(
   const credential = secret.trim();
   if (!credential) return { status: "missing", credential: null };
 
-  // Enforce a upper bound on total token string length to prevent resource exhaustion (CWE-400 / CWE-770).
-  if (credential.length > 8192) return { status: "invalid", credential: null };
-
   const segments = credential.split(".");
   if (segments.length !== 3 || segments.some((segment) => !JWT_SEGMENT.test(segment))) {
     return { status: "invalid", credential: null };

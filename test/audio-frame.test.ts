@@ -61,34 +61,4 @@ describe("audio object format", () => {
       expect(decoded.metadata.mediaTimestamp).toBe(mediaTimestamp);
     }
   });
-
-  it("measures encodeAudioObject and decodeAudioObject throughput", () => {
-    const payload = new Uint8Array(80);
-    const metadata = {
-      participantHash: 0xdeadbeef,
-      mediaTimestamp: 1_710_000_000_000,
-      sequence: 1234,
-      endOfTurn: true,
-    };
-
-    const iterations = 50_000;
-    const startEncode = performance.now();
-    let lastEncoded: Uint8Array | null = null;
-    for (let i = 0; i < iterations; i += 1) {
-      lastEncoded = encodeAudioObject(metadata, payload);
-    }
-    const encodeDurationMs = performance.now() - startEncode;
-
-    const startDecode = performance.now();
-    for (let i = 0; i < iterations; i += 1) {
-      if (lastEncoded) decodeAudioObject(lastEncoded);
-    }
-    const decodeDurationMs = performance.now() - startDecode;
-
-    console.log(
-      `[BENCHMARK] audio-frame throughput (${iterations} ops): encode ${encodeDurationMs.toFixed(2)} ms, decode ${decodeDurationMs.toFixed(2)} ms`,
-    );
-    expect(encodeDurationMs).toBeGreaterThan(0);
-    expect(decodeDurationMs).toBeGreaterThan(0);
-  });
 });

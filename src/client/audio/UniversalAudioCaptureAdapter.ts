@@ -162,10 +162,7 @@ export class PcmFrameAssembler {
       // Performance optimization (⚡ Bolt): Fast-path full-frame slices when pending buffer is empty.
       // Directly slicing full 20ms frames from input samples bypasses intermediate pending buffer writes,
       // cutting float copying overhead in half during continuous audio capture framing.
-      if (
-        this.pendingSamples === 0 &&
-        samples.length - sourceOffset >= CAPTURE_FRAME_SAMPLES
-      ) {
+      if (this.pendingSamples === 0 && samples.length - sourceOffset >= CAPTURE_FRAME_SAMPLES) {
         onFrame(
           samples.slice(sourceOffset, sourceOffset + CAPTURE_FRAME_SAMPLES),
           this.nextTimestamp,

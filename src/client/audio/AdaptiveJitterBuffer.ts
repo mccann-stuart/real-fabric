@@ -108,7 +108,7 @@ export class AdaptiveJitterBuffer<T> {
         if (candidate && candidate.receivedAt < staleBefore) {
           prunedCount += 1;
         } else if (candidate) {
-          if (writeIndex !== readIndex - this.headIndex) {
+          if (writeIndex !== readIndex) {
             this.frames[writeIndex] = candidate;
           }
           writeIndex += 1;

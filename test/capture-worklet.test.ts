@@ -15,7 +15,7 @@ function createCaptureProcessor() {
   return new Capture();
 }
 
-describe("capture-worklet processing and benchmark", () => {
+describe("capture-worklet processing", () => {
   it("aggregates mono input render quanta into exact 960-sample frames", () => {
     const processor = createCaptureProcessor();
     const messages: Array<{ type: string; buffer: ArrayBuffer }> = [];
@@ -31,7 +31,10 @@ describe("capture-worklet processing and benchmark", () => {
     // 15 quanta * 128 = 1920 samples = exactly 2 x 960-sample frames emitted
     expect(messages).toHaveLength(2);
     expect(messages[0]?.type).toBe("frame");
-    const frame0 = new Float32Array(messages[0]!.buffer);
+    const firstMessage = messages[0];
+    expect(firstMessage).toBeDefined();
+    if (!firstMessage) return;
+    const frame0 = new Float32Array(firstMessage.buffer);
     expect(frame0).toHaveLength(960);
     expect(frame0[0]).toBeCloseTo(0.5);
     expect(frame0[959]).toBeCloseTo(0.5);
@@ -51,32 +54,32 @@ describe("capture-worklet processing and benchmark", () => {
     }
 
     expect(messages).toHaveLength(2);
-    const frame0 = new Float32Array(messages[0]!.buffer);
+    const firstMessage = messages[0];
+    expect(firstMessage).toBeDefined();
+    if (!firstMessage) return;
+    const frame0 = new Float32Array(firstMessage.buffer);
     // (0.4 + 0.8) / 2 = 0.6
     expect(frame0[0]).toBeCloseTo(0.6);
   });
 
-  it("measures capture-worklet process performance over 100,000 mono render quanta", () => {
+  it("recycles frame buffers continuously without dropping samples", () => {
     const processor = createCaptureProcessor();
+    let emitted = 0;
+    let totalDropped = 0;
     processor.port.postMessage = (msg: unknown) => {
-      // Recycle buffer back to keep available pool full
-      const m = msg as { buffer: ArrayBuffer };
-      processor.handle({ type: "recycle", buffer: m.buffer });
+      const frame = msg as { buffer: ArrayBuffer; droppedFrames: number };
+      emitted += 1;
+      totalDropped += frame.droppedFrames;
+      processor.handle({ type: "recycle", buffer: frame.buffer });
     };
 
     const inputData = [new Float32Array(128).fill(0.25)];
-    const iterations = 100_000;
-
-    const start = performance.now();
-    for (let i = 0; i < iterations; i++) {
+    for (let i = 0; i < 75; i += 1) {
       processor.process([inputData], []);
     }
-    const end = performance.now();
-    const duration = end - start;
 
-    console.log(
-      `[BENCHMARK] RealFabricCapture.process (${iterations} mono quanta): ${duration.toFixed(2)} ms`,
-    );
-    expect(duration).toBeGreaterThan(0);
+    // 75 quanta * 128 = 9600 samples = 10 full 960-sample frames
+    expect(emitted).toBe(10);
+    expect(totalDropped).toBe(0);
   });
 });
