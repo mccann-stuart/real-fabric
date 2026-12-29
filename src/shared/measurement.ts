@@ -2,8 +2,8 @@
  * H15: a value the client cannot observe must read "Not exposed", never zero.
  *
  * Making that a type rather than a convention is deliberate. A bare `number`
- * defaulting to 0 is indistinguishable from a measured 0, and the demo's whole
- * claim rests on the audience trusting the figures on screen.
+ * defaulting to 0 is indistinguishable from a measured 0, and the inspector is
+ * only worth having if the figures on screen can be trusted.
  */
 
 export const NOT_EXPOSED = "Not exposed" as const;

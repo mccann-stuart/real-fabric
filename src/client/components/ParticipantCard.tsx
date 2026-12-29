@@ -1,4 +1,4 @@
-import { memo, useRef, useState } from "react";
+import { memo } from "react";
 import {
   type AiDisplayActivity,
   aiDisplayActivity,
@@ -30,8 +30,6 @@ export interface ParticipantCardProps {
   subscription?: TrackSubscriptionState | undefined;
   onSubscription?: ((participantId: string, enabled: boolean) => void) | undefined;
   onRouting?: (aiId: string, hearsMe: boolean, iHearIt: boolean) => void;
-  onAddressDown?: (aiId: string) => void;
-  onAddressUp?: (aiId: string) => void;
 }
 
 export const ParticipantCard = memo(function ParticipantCard({
@@ -46,12 +44,7 @@ export const ParticipantCard = memo(function ParticipantCard({
   subscription,
   onSubscription,
   onRouting,
-  onAddressDown,
-  onAddressUp,
 }: ParticipantCardProps) {
-  const [isAddressing, setIsAddressing] = useState(false);
-  const addressing = useRef(false);
-
   const isAi = participant.role === "ai";
   const isReconnecting = participant.state === "reconnecting";
   const activity: AiDisplayActivity | "Reconnecting" | "Speaking" | "Listening" = isReconnecting
@@ -62,23 +55,9 @@ export const ParticipantCard = memo(function ParticipantCard({
         ? "Speaking"
         : "Listening";
 
-  const handleAddressStart = () => {
-    if (addressing.current || isReconnecting) return;
-    addressing.current = true;
-    setIsAddressing(true);
-    onAddressDown?.(participant.id);
-  };
-
-  const handleAddressEnd = () => {
-    if (!addressing.current) return;
-    addressing.current = false;
-    setIsAddressing(false);
-    onAddressUp?.(participant.id);
-  };
-
   const row = routing.find((entry) => entry.aiId === participant.id && entry.humanId === viewerId);
   const subscriptionControl =
-    !current && !participant.simulated && subscription && onSubscription ? (
+    !current && subscription && onSubscription ? (
       <div className="track-controls">
         <Toggle
           label={isAi ? "I hear it" : "I hear them"}
@@ -115,7 +94,6 @@ export const ParticipantCard = memo(function ParticipantCard({
           <span className={isAi ? "label label--ai" : "label label--human"}>
             {isAi ? "AI" : "Human"}
           </span>
-          {participant.simulated ? <span className="label label--simulated">Simulated</span> : null}
           {isAi && participant.address ? <code>{participant.address}</code> : null}
         </p>
         <p className={`participant-card__state participant-card__state--${slug(activity)}`}>
@@ -166,50 +144,6 @@ export const ParticipantCard = memo(function ParticipantCard({
             onChange={(hearsMe) => onRouting(participant.id, hearsMe, row?.iHearIt ?? true)}
           />
           {subscriptionControl}
-          <button
-            className="ask-button"
-            type="button"
-            disabled={isReconnecting}
-            aria-pressed={isAddressing}
-            aria-describedby={`ask-desc-${participant.id}`}
-            aria-label={
-              isReconnecting
-                ? `Hold to ask ${participant.displayName} (${participant.displayName} is reconnecting)`
-                : isAddressing
-                  ? `Asking ${participant.displayName}; release to stop`
-                  : `Hold to ask ${participant.displayName} (press and hold)`
-            }
-            title={
-              isReconnecting
-                ? `${participant.displayName} is reconnecting`
-                : `Press and hold (or Space/Enter) to address ${participant.displayName}`
-            }
-            onPointerDown={handleAddressStart}
-            onPointerUp={handleAddressEnd}
-            onPointerLeave={handleAddressEnd}
-            onPointerCancel={handleAddressEnd}
-            onBlur={handleAddressEnd}
-            onKeyDown={(event) => {
-              if ((event.key === " " || event.key === "Enter") && !event.repeat) {
-                event.preventDefault();
-                handleAddressStart();
-              }
-            }}
-            onKeyUp={(event) => {
-              if (event.key === " " || event.key === "Enter") {
-                event.preventDefault();
-                handleAddressEnd();
-              }
-            }}
-          >
-            {isAddressing
-              ? `Asking ${participant.displayName}…`
-              : `Hold to ask ${participant.displayName}`}
-          </button>
-          <span id={`ask-desc-${participant.id}`} className="sr-only">
-            Press and hold Space, Enter, or primary pointer to address {participant.displayName}.
-            Release to stop.
-          </span>
           {/* FR8: say which form is in effect rather than implying a guarantee
               the transport is not providing. */}
           <small className={`enforcement enforcement--${row?.enforcement ?? "cooperative"}`}>

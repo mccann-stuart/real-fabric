@@ -7,7 +7,6 @@ import {
   type FloorReleaseResult,
   type FloorRequestResult,
   type JoinRoomResponse,
-  MAX_SIMULATED_PARTICIPANTS,
   type RoomSnapshot,
 } from "../src/shared/contracts";
 import { type Room, SCHEMA_VERSION } from "../src/worker/room";
@@ -67,7 +66,6 @@ async function addAi(created: CreateRoomResponse, displayName: string): Promise<
     displayName,
     address: `ai/${displayName.toLowerCase()}`,
     wakeName: displayName,
-    simulated: true,
   });
   expect(status).toBe(201);
   return value;
@@ -296,7 +294,7 @@ describe("H9 and §8 — consent is per human and AI pair", () => {
     expect(graceSnapshot.value.routing[0]?.humanId).toBe(joinedGrace.value.participant.id);
   });
 
-  it("refuses presenter and AI lifecycle controls to a second joined human (SEC-02)", async () => {
+  it("refuses owner-only and AI lifecycle controls to a second joined human (SEC-02)", async () => {
     const created = await createRoom();
     const joined = await call<JoinRoomResponse>(`/api/rooms/${created.room.code}/join`, {
       displayName: "Attendee",
@@ -305,37 +303,33 @@ describe("H9 and §8 — consent is per human and AI pair", () => {
     const secondHumanId = joined.value.participant.id;
     const secondHumanToken = joined.value.rejoinToken;
 
-    // Second human should receive 403 presenter_only when trying presenter actions
+    // A second human receives 403 owner_only for every owner-only action.
     const addAiRes = await call<ApiError>(`/api/rooms/${created.room.code}/ai`, {
       participantId: secondHumanId,
       rejoinToken: secondHumanToken,
       displayName: "Rogue AI",
-      simulated: false,
     });
     expect(addAiRes.status).toBe(403);
-    expect(addAiRes.value.error?.code).toBe("presenter_only");
+    expect(addAiRes.value.error?.code).toBe("owner_only");
 
-    const presenterRes = await call<ApiError>(`/api/rooms/${created.room.code}/presenter`, {
+    const aiToAiRes = await call<ApiError>(`/api/rooms/${created.room.code}/ai-to-ai`, {
       participantId: secondHumanId,
       rejoinToken: secondHumanToken,
-      simulatedHumans: 2,
-      simulatedAis: 2,
-      scriptedResponses: true,
+      operation: "enable",
     });
-    expect(presenterRes.status).toBe(403);
-    expect(presenterRes.value.error?.code).toBe("presenter_only");
+    expect(aiToAiRes.status).toBe(403);
+    expect(aiToAiRes.value.error?.code).toBe("owner_only");
 
-    // Room owner / presenter can successfully perform presenter actions
+    // The room owner can perform the same action.
     const ownerAddAiRes = await call(`/api/rooms/${created.room.code}/ai`, {
       participantId: created.participant.id,
       rejoinToken: created.rejoinToken,
       displayName: "Legit AI",
-      simulated: false,
     });
     expect(ownerAddAiRes.status).toBe(201);
   });
 
-  it("refuses presenter actions when room owner_id is unassigned (fail-closed SEC-02)", async () => {
+  it("refuses owner-only actions when room owner_id is unassigned (fail-closed SEC-02)", async () => {
     const created = await createRoom();
     const stub = roomStub(created.room.code);
     await runInDurableObject(stub, async (_instance: Room, state) => {
@@ -346,10 +340,9 @@ describe("H9 and §8 — consent is per human and AI pair", () => {
       participantId: created.participant.id,
       rejoinToken: created.rejoinToken,
       displayName: "Rogue AI",
-      simulated: false,
     });
     expect(addAiRes.status).toBe(403);
-    expect(addAiRes.value.error?.code).toBe("presenter_only");
+    expect(addAiRes.value.error?.code).toBe("owner_only");
   });
 });
 
@@ -405,7 +398,7 @@ describe("H10 — AI-to-AI off by default and capped", () => {
     expect(refused.value.allowed).toBe(false);
   });
 
-  it("stops the exchange at the cap once a presenter enables it", async () => {
+  it("stops the exchange at the cap once the room owner enables it", async () => {
     const created = await createRoom();
     const enabled = await call<RoomSnapshot>(`/api/rooms/${created.room.code}/ai-to-ai`, {
       ...credential(created),
@@ -802,65 +795,49 @@ describe("FR4 — floor control serialises AI speech", () => {
   });
 });
 
-describe("H11 — presenter simulation is configurable and labelled", () => {
-  it("creates the requested counts and labels every simulated participant", async () => {
+describe("No participant exists without a real publisher", () => {
+  it("has retired the presenter-simulation route, including for the room owner", async () => {
     const created = await createRoom();
-    const configured = await call<RoomSnapshot>(`/api/rooms/${created.room.code}/presenter`, {
+    const { status, value } = await call<ApiError>(`/api/rooms/${created.room.code}/presenter`, {
       ...credential(created),
       simulatedHumans: 5,
       simulatedAis: 2,
       scriptedResponses: true,
     });
+    expect(status).toBe(404);
+    expect(value.error?.code).toBe("not_found");
 
-    const simulated = configured.value.participants.filter((participant) => participant.simulated);
-    expect(simulated.filter((participant) => participant.role === "human")).toHaveLength(5);
-    expect(simulated.filter((participant) => participant.role === "ai")).toHaveLength(2);
-    // AGENTS.md: simulation must be unmistakable, including in the name.
-    for (const participant of simulated) {
-      expect(participant.displayName).toContain("(simulated)");
-    }
-    expect(configured.value.presenter).toEqual({
-      simulatedHumans: 5,
-      simulatedAis: 2,
-      scriptedResponses: true,
-    });
-    // The real presenter is never marked simulated.
-    expect(
-      configured.value.participants.find((participant) => participant.id === created.participant.id)
-        ?.simulated,
-    ).toBe(false);
-  });
-
-  it("reconciles downwards without disturbing the real participant", async () => {
-    const created = await createRoom();
-    await call<RoomSnapshot>(`/api/rooms/${created.room.code}/presenter`, {
-      ...credential(created),
-      simulatedHumans: 6,
-      simulatedAis: 3,
-      scriptedResponses: true,
-    });
-    const reduced = await call<RoomSnapshot>(`/api/rooms/${created.room.code}/presenter`, {
-      ...credential(created),
-      simulatedHumans: 1,
-      simulatedAis: 0,
-      scriptedResponses: false,
-    });
-    expect(reduced.value.participants.filter((participant) => participant.simulated)).toHaveLength(
-      1,
+    const snapshot = await call<RoomSnapshot>(
+      `/api/rooms/${created.room.code}/snapshot`,
+      credential(created),
     );
-    expect(reduced.value.composition.humans).toBe(2);
-    expect(reduced.value.composition.ais).toBe(0);
+    expect(snapshot.value.composition).toEqual({ humans: 1, ais: 0, valid: true });
+    expect(snapshot.value.participants.map((participant) => participant.id)).toEqual([
+      created.participant.id,
+    ]);
   });
 
-  it("rejects a simulated count outside the accepted range", async () => {
+  it("exposes no simulation state in snapshots or participants", async () => {
     const created = await createRoom();
-    const { status } = await call(`/api/rooms/${created.room.code}/presenter`, {
+    const withAi = await addAi(created, "Ada");
+    expect(withAi).not.toHaveProperty("presenter");
+    for (const participant of withAi.participants) {
+      expect(participant).not.toHaveProperty("simulated");
+      expect(participant.displayName).not.toContain("simulated");
+    }
+  });
+
+  it("ignores a legacy simulated flag on an owner-added AI", async () => {
+    const created = await createRoom();
+    const { status, value } = await call<RoomSnapshot>(`/api/rooms/${created.room.code}/ai`, {
       ...credential(created),
-      simulatedHumans: MAX_SIMULATED_PARTICIPANTS + 1,
-      simulatedAis: 0,
-      scriptedResponses: false,
+      displayName: "Ada",
+      simulated: true,
     });
-    expect(status).toBe(400);
+    expect(status).toBe(201);
+    const ai = value.participants.find((participant) => participant.role === "ai");
+    expect(ai?.displayName).toBe("Ada");
+    expect(ai).not.toHaveProperty("simulated");
   });
 });
 
@@ -924,26 +901,23 @@ describe("H12 — the rejoin token reclaims one identity, not two", () => {
   });
 });
 
-describe("Presenter actions require credentials", () => {
+describe("Owner-only actions require credentials", () => {
   it("refuses to add an AI without a valid token", async () => {
     const created = await createRoom();
     const { status } = await call(`/api/rooms/${created.room.code}/ai`, {
       participantId: created.participant.id,
       rejoinToken: "not-the-token",
       displayName: "Rogue",
-      simulated: false,
     });
     expect(status).toBe(401);
   });
 
-  it("refuses to reshape the simulation without a valid token", async () => {
+  it("refuses to enable AI-to-AI exchange without a valid token", async () => {
     const created = await createRoom();
-    const { status } = await call(`/api/rooms/${created.room.code}/presenter`, {
+    const { status } = await call(`/api/rooms/${created.room.code}/ai-to-ai`, {
       participantId: created.participant.id,
       rejoinToken: "not-the-token",
-      simulatedHumans: 3,
-      simulatedAis: 1,
-      scriptedResponses: true,
+      operation: "enable",
     });
     expect(status).toBe(401);
   });

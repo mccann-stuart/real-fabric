@@ -85,8 +85,8 @@ export function PreflightPage({
           has no WebRTC or WebSocket audio fallback.
         </p>
         <p>
-          <b>Draft unavailable:</b> the UI, routing and presenter simulation remain usable; live
-          audio stays blocked until a browser-to-relay trace passes on the pinned draft.
+          <b>Draft unavailable:</b> the UI, routing and inspector remain usable; live audio stays
+          blocked until a browser-to-relay trace passes on the pinned draft.
         </p>
       </section>
 

@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { projectObservedActivity } from "../src/client/room/participantLayout";
 import { RoomSession } from "../src/client/session/RoomSession";
 import type { Participant, RoomSnapshot, RoutingPreference } from "../src/shared/contracts";
+import { audioTrack } from "../src/shared/tracks";
 
 const ROOM_CODE = "AAAAAAAAAAAAAAAAAAAA";
 
@@ -13,7 +14,6 @@ function participant(id: string, role: "human" | "ai"): Participant {
     state: "connected",
     joinedAt: 0,
     reconnectUntil: null,
-    simulated: false,
     address: role === "ai" ? id : null,
     wakeName: role === "ai" ? id : null,
     pipeline: role === "ai" ? "listening" : null,
@@ -55,13 +55,12 @@ function room(participants: Participant[], rows: RoutingPreference[]): RoomSnaps
     },
     aiToAi: { enabled: false, consecutiveTurns: 0, turnCap: 6, cappedAt: null },
     floor: { holderId: null, heldSince: null, queue: [] },
-    presenter: { simulatedHumans: 0, simulatedAis: 0, scriptedResponses: false },
     composition: { humans, ais, valid: humans > 0 },
   };
 }
 
-describe("RoomSession scripted-context cache", () => {
-  it("preserves routing semantics and rebuilds cached lookups for each snapshot", async () => {
+describe("RoomSession participant lookup", () => {
+  it("rebuilds the lookup for each snapshot when deciding which pushed tracks to accept", async () => {
     const session = new RoomSession({
       session: {
         code: ROOM_CODE,
@@ -70,37 +69,46 @@ describe("RoomSession scripted-context cache", () => {
         displayName: "Human 1",
         storedAt: 0,
       },
-      presenterMode: false,
     });
     const internal = session as unknown as {
       applyRoom(snapshot: RoomSnapshot): void;
-      noteScriptedContext(participantId: string): void;
-      scripted: { noteHeardUtterance(aiId: string, humanId: string): void };
+      shouldAcceptPublishedTrack(track: { namespace: string; name: string }): boolean;
     };
-    const noteHeard = vi
-      .spyOn(internal.scripted, "noteHeardUtterance")
-      .mockImplementation(() => undefined);
+    const viewer = participant("human-1", "human");
     const human = participant("human-2", "human");
-    const firstAi = participant("ai-1", "ai");
-    const secondAi = participant("ai-2", "ai");
+    const heardAi = participant("ai-1", "ai");
+    const mutedAi = participant("ai-2", "ai");
+    const row = (aiId: string, iHearIt: boolean): RoutingPreference => ({
+      ...routing(viewer.id, aiId, true),
+      iHearIt,
+    });
 
     internal.applyRoom(
-      room(
-        [human, firstAi, secondAi],
-        [routing(human.id, firstAi.id, true), routing(human.id, secondAi.id, false)],
-      ),
+      room([viewer, human, heardAi, mutedAi], [row(heardAi.id, true), row(mutedAi.id, false)]),
     );
-    internal.noteScriptedContext(human.id);
-    expect(noteHeard).toHaveBeenCalledOnce();
-    expect(noteHeard).toHaveBeenCalledWith(firstAi.id, human.id);
+    const accepts = (id: string) => internal.shouldAcceptPublishedTrack(audioTrack(ROOM_CODE, id));
+    expect(accepts(human.id)).toBe(true);
+    expect(accepts(heardAi.id)).toBe(true);
+    // H9: "I hear it" off is honoured even when the relay pushes the track.
+    expect(accepts(mutedAi.id)).toBe(false);
+    // The viewer never subscribes to their own publication.
+    expect(accepts(viewer.id)).toBe(false);
 
-    noteHeard.mockClear();
-    internal.applyRoom(room([human, secondAi], [routing(human.id, secondAi.id, true)]));
-    internal.noteScriptedContext(human.id);
-    internal.noteScriptedContext("missing-human");
-
-    expect(noteHeard).toHaveBeenCalledOnce();
-    expect(noteHeard).toHaveBeenCalledWith(secondAi.id, human.id);
+    // A later snapshot replaces the lookup rather than merging into it.
+    internal.applyRoom(
+      room([viewer, { ...human, state: "left" }, mutedAi], [row(mutedAi.id, true)]),
+    );
+    expect(accepts(human.id)).toBe(false);
+    expect(accepts(mutedAi.id)).toBe(true);
+    // A correctly scoped track can outrun its membership event.
+    expect(accepts("human-3")).toBe(true);
+    // A track outside the participant's own namespace is never accepted.
+    expect(
+      internal.shouldAcceptPublishedTrack({
+        namespace: `fabric/${ROOM_CODE}/someone-else`,
+        name: "audio/human-3",
+      }),
+    ).toBe(false);
     await session.close();
   });
 });

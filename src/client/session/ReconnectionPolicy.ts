@@ -48,7 +48,7 @@ export class ReconnectionPolicy {
     return { retry: true, attempt: this.attempt, delayMs, elapsedMs };
   }
 
-  /** Called after a successful restore, or when the presenter retries by hand. */
+  /** Called after a successful restore, or when the participant retries by hand. */
   reset(): void {
     this.attempt = 0;
     this.startedAt = null;

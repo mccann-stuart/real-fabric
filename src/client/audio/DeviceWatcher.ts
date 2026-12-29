@@ -4,7 +4,7 @@ import { type Measurement, measured, notExposed } from "../../shared/measurement
  * §11.3 deliverable two: hot-plugged microphones and headsets are detected
  * rather than requiring a reload.
  *
- * The demo's failure case is specific — someone joins with no input device, is
+ * The failure case is specific — someone joins with no input device, is
  * put into listen-only mode, then plugs in a headset and expects to speak. This
  * watches for exactly that transition and tells the session to offer
  * calibration.

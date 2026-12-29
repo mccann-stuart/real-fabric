@@ -1,6 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { AiDirector } from "../src/client/ai/AiDirector";
-import { ScriptedResponder } from "../src/client/ai/ScriptedResponder";
 import { AdaptiveJitterBuffer } from "../src/client/audio/AdaptiveJitterBuffer";
 import {
   DegradationLadder,
@@ -11,7 +9,6 @@ import { DriftEstimator, MAXIMUM_CORRECTION_RATIO } from "../src/client/audio/Dr
 import { PlaybackDeduplicator } from "../src/client/audio/PlaybackDeduplicator";
 import { prioritiseFailureCodes } from "../src/client/components/FailureBanner";
 import { buildEdges } from "../src/client/components/SubscriptionGraph";
-import { DEMO_STEPS, DemoRunner, evaluateStep } from "../src/client/presenter/DemoScript";
 import { COMPACT_THRESHOLD, layoutParticipants } from "../src/client/room/participantLayout";
 import {
   microphoneAction,
@@ -21,9 +18,7 @@ import {
 import { ReconnectionPolicy, TERMINAL_AFTER_MS } from "../src/client/session/ReconnectionPolicy";
 import { SessionTelemetry } from "../src/client/telemetry/SessionTelemetry";
 import {
-  AI_TO_AI_TURN_CAP,
   aiDisplayActivity,
-  BARGE_IN_BUDGET_MS,
   evaluateComposition,
   type Participant,
   type RoutingPreference,
@@ -58,7 +53,6 @@ function human(id: string, overrides: Partial<Participant> = {}): Participant {
     state: "connected",
     joinedAt: 0,
     reconnectUntil: null,
-    simulated: false,
     address: null,
     wakeName: null,
     pipeline: null,
@@ -93,11 +87,11 @@ function routing(overrides: Partial<RoutingPreference> = {}): RoutingPreference 
 describe("H2 — one independent track per participant, no mixing upstream", () => {
   it("addresses humans and AIs identically and opaquely", () => {
     expect(audioTrack("room1", "p1")).toEqual({
-      namespace: "demo/room1/p1",
+      namespace: "fabric/room1/p1",
       name: "audio/p1",
     });
     expect(presenceTrack("room1", "p1")).toEqual({
-      namespace: "demo/room1/p1",
+      namespace: "fabric/room1/p1",
       name: "presence/p1",
     });
     // §6.2: a human and an AI are indistinguishable at the relay, and neither
@@ -111,27 +105,27 @@ describe("H2 — one independent track per participant, no mixing upstream", () 
     expect(parseTrackName("audio/p1")).toEqual({ kind: "audio", participantId: "p1" });
   });
 
-  it("prefixes room identifiers with demo/ to form room namespace", () => {
-    expect(roomNamespace("room1")).toBe("demo/room1");
-    expect(roomNamespace("")).toBe("demo/");
+  it("prefixes room identifiers with fabric/ to form room namespace", () => {
+    expect(roomNamespace("room1")).toBe("fabric/room1");
+    expect(roomNamespace("")).toBe("fabric/");
     expect(roomNamespace("550e8400-e29b-41d4-a716-446655440000")).toBe(
-      "demo/550e8400-e29b-41d4-a716-446655440000",
+      "fabric/550e8400-e29b-41d4-a716-446655440000",
     );
-    expect(roomNamespace("stage/room-1")).toBe("demo/stage/room-1");
+    expect(roomNamespace("stage/room-1")).toBe("fabric/stage/room-1");
   });
 
   it("gives each publisher a distinct namespace under the room prefix", () => {
-    expect(participantNamespace("room1", "p1")).toBe("demo/room1/p1");
+    expect(participantNamespace("room1", "p1")).toBe("fabric/room1/p1");
     expect(audioTrack("room1", "p1").namespace).not.toBe(audioTrack("room1", "p2").namespace);
-    expect(audioTrack("room1", "p1").namespace.startsWith("demo/room1/")).toBe(true);
+    expect(audioTrack("room1", "p1").namespace.startsWith("fabric/room1/")).toBe(true);
   });
 
   it("combines namespace and name into a single track key string", () => {
-    expect(trackKey({ namespace: "demo/room1/p1", name: "audio/p1" })).toBe(
-      "demo/room1/p1/audio/p1",
+    expect(trackKey({ namespace: "fabric/room1/p1", name: "audio/p1" })).toBe(
+      "fabric/room1/p1/audio/p1",
     );
-    expect(trackKey(audioTrack("room1", "p1"))).toBe("demo/room1/p1/audio/p1");
-    expect(trackKey(presenceTrack("room1", "p1"))).toBe("demo/room1/p1/presence/p1");
+    expect(trackKey(audioTrack("room1", "p1"))).toBe("fabric/room1/p1/audio/p1");
+    expect(trackKey(presenceTrack("room1", "p1"))).toBe("fabric/room1/p1/presence/p1");
     expect(trackKey({ namespace: "", name: "" })).toBe("/");
     expect(trackKey({ namespace: "ns", name: "" })).toBe("ns/");
     expect(trackKey({ namespace: "", name: "name" })).toBe("/name");
@@ -368,91 +362,7 @@ describe("H3 — one pinned browser, others warned", () => {
   });
 });
 
-describe("H5 and H10 — addressing, floor control and the AI-to-AI cap", () => {
-  it("never starts a turn without an address", () => {
-    const director = new AiDirector();
-    director.register("a1");
-    // There is no other entry point: ambient audio cannot reach a turn.
-    expect(director.speaking).toBeNull();
-    expect(director.address("a1", "h1").result).toBe("speaking");
-  });
-
-  it("serialises AI speech and queues the second AI", () => {
-    const director = new AiDirector();
-    director.register("a1");
-    director.register("a2");
-    expect(director.address("a1", "h1").result).toBe("speaking");
-    const second = director.address("a2", "h1");
-    expect(second.result).toBe("queued");
-    expect(director.waiting).toEqual(["a2"]);
-
-    const promoted = director.endTurn("a1");
-    expect(promoted?.aiId).toBe("a2");
-    expect(director.waiting).toEqual([]);
-  });
-
-  it("refuses AI-to-AI by default and caps it once enabled", () => {
-    const director = new AiDirector();
-    director.register("a1");
-    expect(director.address("a1", "a2", "ai")).toEqual({
-      result: "refused",
-      reason: "ai_to_ai_disabled",
-    });
-
-    director.setAiToAi(true);
-    for (let turn = 0; turn < AI_TO_AI_TURN_CAP; turn += 1) {
-      expect(director.address("a1", "a2", "ai").result).toBe("speaking");
-      director.endTurn("a1");
-    }
-    expect(director.address("a1", "a2", "ai")).toEqual({ result: "refused", reason: "turn_cap" });
-    expect(director.aiToAi.consecutiveTurns).toBe(AI_TO_AI_TURN_CAP);
-  });
-
-  it("lets a human turn break the AI-to-AI chain", () => {
-    const director = new AiDirector();
-    director.register("a1");
-    director.setAiToAi(true);
-    director.address("a1", "a2", "ai");
-    director.endTurn("a1");
-    expect(director.aiToAi.consecutiveTurns).toBe(1);
-    director.address("a1", "h1", "human");
-    expect(director.aiToAi.consecutiveTurns).toBe(0);
-  });
-
-  it("suspends an AI while a subscribed human is reconnecting", () => {
-    const director = new AiDirector();
-    director.register("a1");
-    director.suspendHuman("h1");
-    expect(director.address("a1", "h1")).toEqual({ result: "refused", reason: "suspended" });
-    director.resumeHuman("h1");
-    expect(director.address("a1", "h1").result).toBe("speaking");
-  });
-});
-
-describe("H6 — barge-in inside 300 ms, including objects in flight", () => {
-  it("measures the stop latency against the budget", () => {
-    let clock = 1_000;
-    const director = new AiDirector({ now: () => clock });
-    director.register("a1");
-    director.address("a1", "h1");
-
-    clock = 1_180;
-    const result = director.bargeIn(1_000);
-    expect(result).not.toBeNull();
-    expect(result?.latencyMs).toBe(180);
-    expect(result?.withinBudget).toBe(true);
-    expect(director.speaking).toBeNull();
-  });
-
-  it("reports a missed budget rather than rounding it away", () => {
-    let clock = 1_000;
-    const director = new AiDirector({ now: () => clock });
-    director.register("a1");
-    director.address("a1", "h1");
-    clock = 1_000 + BARGE_IN_BUDGET_MS + 40;
-    expect(director.bargeIn(1_000)?.withinBudget).toBe(false);
-  });
-
+describe("H6 — a cancelled group is discarded, including objects in flight", () => {
   it("discards buffered and in-flight objects from the cancelled group", () => {
     const buffer = new AdaptiveJitterBuffer<string>();
     buffer.push({ sequence: 1, groupId: 7, receivedAt: 1_000, value: "a" });
@@ -727,56 +637,6 @@ describe("H9 — per-AI routing, honestly labelled", () => {
       "a1",
     ]);
     expect(withoutConsent.find((edge) => edge.kind === "ai_inbound")?.live).toBe(false);
-  });
-
-  it("lets an AI answer only what it actually received", () => {
-    const responder = new ScriptedResponder();
-    expect(responder.respond({ aiId: "a1", askedBy: "h1", now: 0 }).canAnswer).toBe(false);
-
-    responder.noteHeardUtterance("a1", "h1");
-    expect(responder.respond({ aiId: "a1", askedBy: "h1", now: 0 }).canAnswer).toBe(true);
-
-    // Withdrawing consent means it genuinely cannot answer afterwards.
-    responder.resetHeard("a1", "h1");
-    const refused = responder.respond({ aiId: "a1", askedBy: "h1", now: 0 });
-    expect(refused.canAnswer).toBe(false);
-    expect(refused.label).toMatch(/Scripted/);
-  });
-
-  it("applies state updates safely without deep nesting", () => {
-    const responder = new ScriptedResponder();
-
-    // Falsy or missing items state handled gracefully
-    responder.applyState({});
-    expect(responder.getItems()).toEqual([]);
-
-    // Items without ID are skipped, new items are added, existing items are updated
-    responder.applyState({
-      items: [
-        { name: "No ID item" } as unknown as { id: string },
-        { id: "item1", val: 10 },
-        { id: "item2", val: 20 },
-      ],
-    });
-
-    expect(responder.getItems()).toEqual([
-      { id: "item1", val: 10 },
-      { id: "item2", val: 20 },
-    ]);
-
-    // Update existing item
-    responder.applyState({
-      items: [{ id: "item1", val: 15 }],
-    });
-
-    expect(responder.getItems()).toEqual([
-      { id: "item1", val: 15 },
-      { id: "item2", val: 20 },
-    ]);
-
-    // Clearing clears items
-    responder.clear();
-    expect(responder.getItems()).toEqual([]);
   });
 });
 
@@ -1119,115 +979,5 @@ describe("§4.2 — the grid scales without churning", () => {
     );
     const result = layoutParticipants(participants, "h0", ["h3"]);
     expect(result.prominent.map((participant) => participant.id)).toContain("h3");
-  });
-});
-
-describe("H16 — the §12 script, twice clean", () => {
-  it("encodes every cue in the specification order", () => {
-    expect(DEMO_STEPS).toHaveLength(12);
-    const times = DEMO_STEPS.map((step) => step.atSeconds);
-    expect([...times].sort((left, right) => left - right)).toEqual(times);
-  });
-
-  it("fails the fan-out cue when the uplink is not one track", () => {
-    const context = {
-      msSinceRoomOpen: 1_000,
-      participantCount: 4,
-      aisSpeaking: 0,
-      publishedTracks: measured(2),
-      subscribedTracks: measured(3),
-      lastBargeInMs: notExposed<number>("none"),
-      lastRoutingChangeMs: notExposed<number>("none"),
-      partialContextAiIds: [],
-      floorQueueLength: 0,
-      duplicatePlaybackDetected: false,
-      identityReclaimed: true,
-      unobservablesLabelled: true,
-    };
-    expect(evaluateStep("fan_out", context).outcome).toBe("failed");
-    expect(evaluateStep("fan_out", { ...context, publishedTracks: measured(1) }).outcome).toBe(
-      "passed",
-    );
-  });
-
-  it("fails the human-exchange cue if any AI speaks unaddressed", () => {
-    const base = {
-      msSinceRoomOpen: 1_000,
-      participantCount: 4,
-      aisSpeaking: 1,
-      publishedTracks: measured(1),
-      subscribedTracks: measured(3),
-      lastBargeInMs: notExposed<number>("none"),
-      lastRoutingChangeMs: notExposed<number>("none"),
-      partialContextAiIds: [],
-      floorQueueLength: 0,
-      duplicatePlaybackDetected: false,
-      identityReclaimed: true,
-      unobservablesLabelled: true,
-    };
-    expect(evaluateStep("human_exchange", base).outcome).toBe("failed");
-    expect(evaluateStep("human_exchange", { ...base, aisSpeaking: 0 }).outcome).toBe("passed");
-  });
-
-  it("fails the reload cue on duplicate playback", () => {
-    const base = {
-      msSinceRoomOpen: 1_000,
-      participantCount: 2,
-      aisSpeaking: 0,
-      publishedTracks: measured(1),
-      subscribedTracks: measured(1),
-      lastBargeInMs: notExposed<number>("none"),
-      lastRoutingChangeMs: notExposed<number>("none"),
-      partialContextAiIds: [],
-      floorQueueLength: 0,
-      duplicatePlaybackDetected: true,
-      identityReclaimed: true,
-      unobservablesLabelled: true,
-    };
-    expect(evaluateStep("reload", base).outcome).toBe("failed");
-    expect(evaluateStep("reload", { ...base, duplicatePlaybackDetected: false }).outcome).toBe(
-      "passed",
-    );
-  });
-
-  it("requires two clean runs and does not count a skipped cue as a pass", () => {
-    let clock = 0;
-    const runner = new DemoRunner(() => ++clock);
-    const clean = {
-      msSinceRoomOpen: 1_000,
-      participantCount: 2,
-      aisSpeaking: 0,
-      publishedTracks: measured(1),
-      subscribedTracks: measured(1),
-      lastBargeInMs: measured(120),
-      lastRoutingChangeMs: measured(200),
-      partialContextAiIds: ["a1"],
-      floorQueueLength: 0,
-      duplicatePlaybackDetected: false,
-      identityReclaimed: true,
-      unobservablesLabelled: true,
-    };
-
-    for (let run = 0; run < 2; run += 1) {
-      runner.begin();
-      for (let step = 0; step < DEMO_STEPS.length; step += 1) runner.record(clean, "passed");
-    }
-    expect(runner.cleanRuns).toBe(2);
-    expect(runner.releaseGateMet).toBe(true);
-
-    const skipping = new DemoRunner(() => ++clock);
-    skipping.begin();
-    for (let step = 0; step < DEMO_STEPS.length; step += 1) skipping.record(clean, "skipped");
-    expect(skipping.cleanRuns).toBe(0);
-    expect(skipping.releaseGateMet).toBe(false);
-  });
-
-  it("marks an abandoned run as failed rather than incomplete", () => {
-    let clock = 0;
-    const runner = new DemoRunner(() => ++clock);
-    runner.begin();
-    runner.abandon("network dropped");
-    expect(runner.history[0]?.clean).toBe(false);
-    expect(runner.history[0]?.results.every((result) => result.outcome !== "pending")).toBe(true);
   });
 });

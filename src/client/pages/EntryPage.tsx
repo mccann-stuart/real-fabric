@@ -1,5 +1,5 @@
 import type { KeyboardEvent } from "react";
-import { MAX_SIMULATED_PARTICIPANTS, PINNED_MOQT_DRAFT } from "../../shared/contracts";
+import { PINNED_MOQT_DRAFT } from "../../shared/contracts";
 import type { ConfigurationMatch } from "../../shared/pinnedConfiguration";
 import { Brand } from "../components/Brand";
 import { FailureBanner } from "../components/FailureBanner";
@@ -29,10 +29,6 @@ export function EntryPage({
     busy,
     pendingMode,
     error,
-    simulatedHumans,
-    setSimulatedHumans,
-    simulatedAis,
-    setSimulatedAis,
     enterRoom,
   } = useEntryForm({ navigate, initialCode, stopMicrophone });
 
@@ -108,12 +104,12 @@ export function EntryPage({
               className="button button--primary"
               disabled={busy}
               aria-busy={pendingMode === "create"}
-              aria-label={pendingMode === "create" ? "Creating demo room…" : "Create demo room"}
-              title={pendingMode === "create" ? "Creating demo room…" : "Create demo room"}
+              aria-label={pendingMode === "create" ? "Creating room…" : "Create room"}
+              title={pendingMode === "create" ? "Creating room…" : "Create room"}
               type="button"
               onClick={() => void enterRoom("create")}
             >
-              {pendingMode === "create" ? "Creating demo room…" : "Create demo room"}
+              {pendingMode === "create" ? "Creating room…" : "Create room"}
             </button>
             <button
               className="button"
@@ -127,21 +123,6 @@ export function EntryPage({
               {pendingMode === "join" ? "Joining room…" : "Join room"}
             </button>
             <button
-              className="button"
-              disabled={busy}
-              aria-busy={pendingMode === "presenter"}
-              aria-label={
-                pendingMode === "presenter" ? "Opening presenter mode…" : "Solo presenter mode"
-              }
-              title={
-                pendingMode === "presenter" ? "Opening presenter mode…" : "Solo presenter mode"
-              }
-              type="button"
-              onClick={() => void enterRoom("presenter")}
-            >
-              {pendingMode === "presenter" ? "Opening presenter mode…" : "Solo presenter mode"}
-            </button>
-            <button
               className="link-button link-button--large"
               type="button"
               aria-label="Run pre-flight only"
@@ -151,38 +132,6 @@ export function EntryPage({
               Run pre-flight only <span aria-hidden="true">→</span>
             </button>
           </div>
-
-          <fieldset className="simulation-config">
-            <legend>Solo presenter mode — simulated participants</legend>
-            <label htmlFor="entry-simulated-humans">
-              Humans
-              <input
-                id="entry-simulated-humans"
-                type="number"
-                min={0}
-                max={MAX_SIMULATED_PARTICIPANTS}
-                value={simulatedHumans}
-                aria-describedby="simulation-config-desc"
-                onChange={(event) => setSimulatedHumans(Number(event.target.value))}
-              />
-            </label>
-            <label htmlFor="entry-simulated-ais">
-              AIs
-              <input
-                id="entry-simulated-ais"
-                type="number"
-                min={0}
-                max={MAX_SIMULATED_PARTICIPANTS}
-                value={simulatedAis}
-                aria-describedby="simulation-config-desc"
-                onChange={(event) => setSimulatedAis(Number(event.target.value))}
-              />
-            </label>
-            <p id="simulation-config-desc">
-              Simulated participants are labelled everywhere they appear and never stand in for a
-              working relay or AI pipeline.
-            </p>
-          </fieldset>
 
           <button
             className="mic-test"

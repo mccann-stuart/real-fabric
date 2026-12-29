@@ -31,7 +31,7 @@ export interface CaptureLatencyStats {
 }
 
 export interface CaptureOptions {
-  /** Presenter-adjustable per FR3. */
+  /** Adjustable per FR3. */
   bitrate?: number;
   onEncodedFrame: (frame: EncodedAudioChunk) => void;
   /** H6: fires the instant this human starts speaking. */

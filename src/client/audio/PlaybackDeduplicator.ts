@@ -3,9 +3,8 @@
  * participant, group and object identifiers.
  *
  * A reload inside the rejoin window resubscribes from a position the previous
- * session had already played. Without this, the demo's most visible moment —
- * the presenter reloading on stage — plays the last second of every track
- * twice.
+ * session had already played. Without this, a reload in the middle of a call
+ * plays the last second of every track twice.
  */
 
 /** One group is one second of audio (§6.3), so this is a few seconds of memory. */

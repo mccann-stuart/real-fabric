@@ -3,14 +3,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { storeSession } from "../src/client/api";
 import type { CapturePath } from "../src/client/audio/UniversalAudioCaptureAdapter";
-import { DemoScriptPanel } from "../src/client/components/DemoScriptPanel";
 import { FailureBanner, FailureList } from "../src/client/components/FailureBanner";
-import { Inspector } from "../src/client/components/Inspector";
+import { Events, Inspector } from "../src/client/components/Inspector";
 import { LeaveRoomDialog } from "../src/client/components/LeaveRoomDialog";
 import { MeasurementValue } from "../src/client/components/MeasurementValue";
 import { ParticipantCard } from "../src/client/components/ParticipantCard";
 import { PreflightPanel } from "../src/client/components/PreflightPanel";
-import { PresenterStrip } from "../src/client/components/PresenterStrip";
 import { RoomStatusStack } from "../src/client/components/RoomStatusStack";
 import { RoomTopBar } from "../src/client/components/RoomTopBar";
 import { StatusLight } from "../src/client/components/StatusLight";
@@ -38,24 +36,35 @@ describe("Micro-UX & Accessibility Improvements", () => {
       }),
     );
 
-    expect(html).toContain('aria-label="Create demo room"');
-    expect(html).toContain('title="Create demo room"');
+    expect(html).toContain('aria-label="Create room"');
+    expect(html).toContain('title="Create room"');
     expect(html).toContain('aria-label="Join room"');
     expect(html).toContain('title="Join room"');
-    expect(html).toContain('aria-label="Solo presenter mode"');
-    expect(html).toContain('title="Solo presenter mode"');
     expect(html).toContain('id="entry-display-name"');
     expect(html).toContain('id="entry-room-code"');
     expect(html).toContain('autoCorrect="off"');
     expect(html).toContain('spellCheck="false"');
     expect(html).toContain("button--primary");
-    expect(html).toContain('aria-describedby="simulation-config-desc"');
-    expect(html).toContain('id="simulation-config-desc"');
     expect(html).toContain('aria-label="Mic level test"');
     expect(html).toContain('aria-label="Run pre-flight only"');
     expect(html).toContain('<span aria-hidden="true">⌁ </span>Headphones required');
     expect(html).toContain('Protocol inspector <span aria-hidden="true">→</span>');
     expect(html).toContain("Microphone level not exposed until the test runs.");
+  });
+
+  it("offers no simulated room: entry is create, join or pre-flight only", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(EntryPage, {
+        configuration: TEST_CONFIGURATION,
+        navigate: () => {},
+      }),
+    );
+
+    expect(html).not.toContain("Solo presenter mode");
+    expect(html).not.toMatch(/simulat/i);
+    expect(html).not.toMatch(/demo room/i);
+    expect(html).toContain("People and AIs speaking over Media over QUIC.");
+    expect(html).toContain("Run pre-flight only");
   });
 
   it("renders inline error feedback and ARIA attributes when room code validation fails", () => {
@@ -67,10 +76,6 @@ describe("Micro-UX & Accessibility Improvements", () => {
       busy: false,
       pendingMode: null,
       error: "Enter the complete 20-character room code.",
-      simulatedHumans: 5,
-      setSimulatedHumans: () => {},
-      simulatedAis: 2,
-      setSimulatedAis: () => {},
       enterRoom: async () => {},
     });
 
@@ -92,97 +97,26 @@ describe("Micro-UX & Accessibility Improvements", () => {
     spy.mockRestore();
   });
 
-  it("renders PresenterStrip export button and live turn status with accessible attributes", () => {
-    const room: RoomSnapshot = {
-      code: "TEST1234",
-      createdAt: 1_000,
-      expiresAt: 100_000,
-      participants: [],
-      routing: [],
-      partialContextAiIds: [],
-      floor: { holderId: null, queue: [], heldSince: null },
-      aiToAi: { enabled: true, turnCap: 6, consecutiveTurns: 2, cappedAt: null },
-      presenter: { simulatedHumans: 0, simulatedAis: 0, scriptedResponses: false },
-      composition: { humans: 1, ais: 0, valid: true },
-      transport: {
-        endpoint: "https://relay.test",
-        endpointName: "relay.test",
-        draft: "18",
-        availability: "available",
-        reason: "Available",
-        failure: null,
-        traceVerified: false,
-        routingEnforcement: "cooperative",
-        discovery: "subscribe_namespace",
-      },
-    };
+  it("keeps the sanitised telemetry export reachable from the inspector event stream", () => {
+    const onExport = vi.fn();
     const html = renderToStaticMarkup(
-      React.createElement(PresenterStrip, {
-        room,
-        phase: { name: "live" },
-        metrics: {
-          transportReadyMs: notExposed<number>("Not exposed"),
-          firstAudioMs: notExposed<number>("Not exposed"),
-          publishedTracks: notExposed<number>("Not exposed"),
-          subscribedTracks: notExposed<number>("Not exposed"),
-          worstBufferMs: notExposed<number>("Not exposed"),
-          jitterTargetMs: notExposed<number>("Not exposed"),
-          captureFrameMs: notExposed<number>("Not exposed"),
-          encodeCallbackMs: notExposed<number>("Not exposed"),
-          receiverHoldMs: notExposed<number>("Not exposed"),
-          decodeCallbackMs: notExposed<number>("Not exposed"),
-          outputLatencyMs: notExposed<number>("Not exposed"),
-          transportRttMs: notExposed<number>("Not exposed"),
-          transportMinRttMs: notExposed<number>("Not exposed"),
-          transportRttVariationMs: notExposed<number>("Not exposed"),
-          publishSetupMs: notExposed<number>("Not exposed"),
-          subscribeSetupMs: notExposed<number>("Not exposed"),
-          lateDrops: notExposed<number>("Not exposed"),
-          cancelledDrops: notExposed<number>("Not exposed"),
-          concealedFrames: notExposed<number>("Not exposed"),
-          comfortNoiseFrames: notExposed<number>("Not exposed"),
-          lastBargeInMs: notExposed<number>("Not exposed"),
-          lastRoutingChangeMs: notExposed<number>("Not exposed"),
-          reconnects: notExposed<number>("Not exposed"),
-          dtxEnabled: notExposed<boolean>("Not exposed"),
-          capturePath: notExposed<CapturePath>("Not exposed"),
-          publishedObjects: notExposed<number>("Not exposed"),
-          subscribedObjects: notExposed<number>("Not exposed"),
-          publishedObjectsPerSecond: notExposed<number>("Not exposed"),
-          objectsPerSecond: notExposed<number>("Not exposed"),
-          meanPublishedObjectBytes: notExposed<number>("Not exposed"),
-          meanObjectBytes: notExposed<number>("Not exposed"),
-          lastPublishedObjectId: notExposed<number>("Not exposed"),
-          lastSubscribedObjectId: notExposed<number>("Not exposed"),
-          lastPublishedObjectAgeMs: notExposed<number>("Not exposed"),
-          lastSubscribedObjectAgeMs: notExposed<number>("Not exposed"),
-          lateDropRate: notExposed<number>("Not exposed"),
-          aggregateBufferMs: notExposed<number>("Not exposed"),
-          worstDriftPpm: notExposed<number>("Not exposed"),
-          activeDecoders: notExposed<number>("Not exposed"),
-          audioInputs: notExposed<number>("Not exposed"),
-          deviceChanges: notExposed<number>("Not exposed"),
-        },
-        degradation: {
-          step: 0,
-          nominalBufferMs: 60,
-          announcement: null,
-          releasedDecoders: [],
-          unsubscribed: [],
-        },
-        lastError: null,
-        onSimulate: () => {},
-        onAiToAi: () => {},
-        onExport: () => {},
+      React.createElement(Events, {
+        events: [
+          { id: "event-1", at: 1_000, kind: "publish", subject: null, detail: "PUBLISH_OK" },
+        ],
+        onExport,
       }),
     );
 
     expect(html).toContain('aria-label="Export sanitised session telemetry JSON"');
     expect(html).toContain('title="Export sanitised session telemetry JSON"');
     expect(html).toContain("Export sanitised JSON");
-    expect(html).toContain('aria-hidden="true"');
-    expect(html).toContain('class="turn-counter" role="status" aria-live="polite"');
-    expect(html).toContain("AI-to-AI turns 2 / 6");
+    expect(html).toContain("[publish]");
+    expect(html).not.toContain("simulated");
+
+    // Without a session there is nothing to export, so no dead control is drawn.
+    const withoutSession = renderToStaticMarkup(React.createElement(Events, { events: [] }));
+    expect(withoutSession).not.toContain("Export sanitised JSON");
   });
 
   it("renders accessible toggle switches inside participant card", () => {
@@ -192,7 +126,6 @@ describe("Micro-UX & Accessibility Improvements", () => {
       role: "ai",
       state: "connected",
       address: "ai/ada",
-      simulated: false,
       pipeline: "listening",
       joinedAt: 1000,
       reconnectUntil: null,
@@ -226,19 +159,16 @@ describe("Micro-UX & Accessibility Improvements", () => {
     expect(html).toContain('title="Hears me (Ada AI)"');
     expect(html).toContain('type="checkbox"');
     expect(html).toContain('aria-label="Hears me (Ada AI)"');
-    expect(html).toContain('aria-label="Hold to ask Ada AI (press and hold)"');
-    expect(html).toContain('aria-describedby="ask-desc-ai-1"');
-    expect(html).toContain('title="Press and hold (or Space/Enter) to address Ada AI"');
+    expect(html).not.toContain("ask-button");
   });
 
-  it("disables ask-button and displays explanatory tooltip when AI is reconnecting", () => {
+  it("shows a reconnecting AI as reconnecting while keeping the consent controls", () => {
     const reconnectingAi: Participant = {
       id: "ai-1",
       displayName: "Ada AI",
       role: "ai",
       state: "reconnecting",
       address: "ai/ada",
-      simulated: false,
       pipeline: "listening",
       joinedAt: 1000,
       reconnectUntil: 2000,
@@ -268,11 +198,10 @@ describe("Micro-UX & Accessibility Improvements", () => {
       }),
     );
 
-    expect(html).toContain('class="ask-button"');
-    expect(html).toContain("disabled");
-    expect(html).toContain('title="Ada AI is reconnecting"');
-    expect(html).toContain('aria-label="Hold to ask Ada AI (Ada AI is reconnecting)"');
-    expect(html).toContain('aria-describedby="ask-desc-ai-1"');
+    expect(html).toContain("participant-card--reconnecting");
+    expect(html).toContain("Reconnecting");
+    expect(html).toContain('aria-label="Hears me (Ada AI)"');
+    expect(html).not.toContain("ask-button");
   });
 
   it("shows a measured microphone level only while capture is available", () => {
@@ -282,7 +211,6 @@ describe("Micro-UX & Accessibility Improvements", () => {
       role: "human",
       state: "connected",
       address: null,
-      simulated: false,
       pipeline: null,
       joinedAt: 1_000,
       reconnectUntil: null,
@@ -353,7 +281,6 @@ describe("Micro-UX & Accessibility Improvements", () => {
       partialContextAiIds: [],
       floor: { holderId: null, queue: [], heldSince: null },
       aiToAi: { enabled: false, turnCap: 6, consecutiveTurns: 0, cappedAt: null },
-      presenter: { simulatedHumans: 0, simulatedAis: 0, scriptedResponses: false },
       composition: { humans: 1, ais: 0, valid: true },
       transport: {
         endpoint: "https://relay.test",
@@ -388,7 +315,7 @@ describe("Micro-UX & Accessibility Improvements", () => {
       cancelledDrops: notExposed<number>("Not exposed"),
       concealedFrames: notExposed<number>("Not exposed"),
       comfortNoiseFrames: notExposed<number>("Not exposed"),
-      lastBargeInMs: notExposed<number>("Not exposed"),
+      trimmedSilenceFrames: notExposed<number>("Not exposed"),
       lastRoutingChangeMs: notExposed<number>("Not exposed"),
       reconnects: notExposed<number>("Not exposed"),
       dtxEnabled: notExposed<boolean>("Not exposed"),
@@ -637,7 +564,7 @@ describe("Micro-UX & Accessibility Improvements", () => {
             cancelledDrops: notExposed<number>("Not exposed"),
             concealedFrames: notExposed<number>("Not exposed"),
             comfortNoiseFrames: notExposed<number>("Not exposed"),
-            lastBargeInMs: notExposed<number>("Not exposed"),
+            trimmedSilenceFrames: notExposed<number>("Not exposed"),
             lastRoutingChangeMs: notExposed<number>("Not exposed"),
             reconnects: notExposed<number>("Not exposed"),
             dtxEnabled: notExposed<boolean>("Not exposed"),
@@ -715,55 +642,6 @@ describe("Micro-UX & Accessibility Improvements", () => {
     expect(html).toContain('<span aria-hidden="true">← </span>Back to room entry');
   });
 
-  it("renders DemoScriptPanel action buttons and release gate live status with descriptive aria labels and title tooltips", () => {
-    const idleHtml = renderToStaticMarkup(
-      React.createElement(DemoScriptPanel, {
-        currentStep: null,
-        runs: [],
-        cleanRuns: 0,
-        releaseGateMet: false,
-        running: false,
-        onBegin: () => {},
-        onRecord: () => {},
-        onAbandon: () => {},
-      }),
-    );
-
-    expect(idleHtml).toContain('aria-label="Start run 1"');
-    expect(idleHtml).toContain('title="Start run 1"');
-    expect(idleHtml).toContain('<time dateTime="PT0M0S">0:00</time>');
-
-    const html = renderToStaticMarkup(
-      React.createElement(DemoScriptPanel, {
-        currentStep: {
-          id: "step-1",
-          atSeconds: 0,
-          action: "Start speech",
-          mustBeVisible: "Waveform visible",
-          verification: "presenter",
-        },
-        runs: [],
-        cleanRuns: 1,
-        releaseGateMet: false,
-        running: true,
-        onBegin: () => {},
-        onRecord: () => {},
-        onAbandon: () => {},
-      }),
-    );
-
-    expect(html).toContain('aria-label="Mark cue at 0:00 as seen"');
-    expect(html).toContain('title="Mark cue at 0:00 as seen"');
-    expect(html).toContain('aria-label="Mark cue at 0:00 as not seen"');
-    expect(html).toContain('title="Mark cue at 0:00 as not seen"');
-    expect(html).toContain('aria-label="Skip cue at 0:00"');
-    expect(html).toContain('title="Skip cue at 0:00"');
-    expect(html).toContain('aria-label="Abandon current demo run"');
-    expect(html).toContain('title="Abandon current demo run"');
-    expect(html).toContain('class="gate" role="status" aria-live="polite"');
-    expect(html).toContain("1 / 2 clean runs");
-  });
-
   it("renders PreflightPanel with fieldset legend groupings, contextual status labels, and omits empty reason paragraphs", () => {
     const html = renderToStaticMarkup(
       React.createElement(PreflightPanel, {
@@ -836,7 +714,6 @@ describe("Micro-UX & Accessibility Improvements", () => {
       address: role === "ai" ? `ai/${id}` : null,
       wakeName: role === "ai" ? id : null,
       pipeline: role === "ai" ? "listening" : null,
-      simulated: false,
       joinedAt: 1_000,
       reconnectUntil: null,
       lastActiveAt: 1_000,
@@ -893,12 +770,7 @@ describe("Micro-UX & Accessibility Improvements", () => {
   });
 
   it("renders SVG title elements for relay and participant graph nodes", () => {
-    const participant = (
-      id: string,
-      name: string,
-      role: "human" | "ai",
-      simulated = false,
-    ): Participant => ({
+    const participant = (id: string, name: string, role: "human" | "ai"): Participant => ({
       id,
       displayName: name,
       role,
@@ -906,7 +778,6 @@ describe("Micro-UX & Accessibility Improvements", () => {
       address: role === "ai" ? `ai/${id}` : null,
       wakeName: role === "ai" ? id : null,
       pipeline: role === "ai" ? "listening" : null,
-      simulated,
       joinedAt: 1_000,
       reconnectUntil: null,
       lastActiveAt: 1_000,
@@ -915,7 +786,7 @@ describe("Micro-UX & Accessibility Improvements", () => {
       React.createElement(SubscriptionGraph, {
         participants: [
           participant("you", "Ada Lovelace", "human"),
-          participant("atlas", "Atlas AI", "ai", true),
+          participant("atlas", "Atlas AI", "ai"),
         ],
         routing: [],
         viewerId: "you",
@@ -926,7 +797,7 @@ describe("Micro-UX & Accessibility Improvements", () => {
 
     expect(html).toContain("<title>MoQ Relay</title>");
     expect(html).toContain("<title>Ada Lovelace (Human, You)</title>");
-    expect(html).toContain("<title>Atlas AI (AI, Simulated)</title>");
+    expect(html).toContain("<title>Atlas AI (AI)</title>");
   });
 
   it("renders MeasurementValue with accessible aria-label explaining unexposed reason", () => {

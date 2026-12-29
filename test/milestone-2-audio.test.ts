@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { DeviceWatcher, type MediaDeviceSource } from "../src/client/audio/DeviceWatcher";
 import {
   DriftEstimator,
@@ -19,8 +19,10 @@ import {
 import { PlaybackDeduplicator } from "../src/client/audio/PlaybackDeduplicator";
 import {
   DRIFT_RECOVERY_OBSERVATIONS,
+  LIVE_EDGE_FRAMES,
   MAXIMUM_DECODER_QUEUE_SIZE,
   MAXIMUM_DRAIN_FRAMES_PER_CALL,
+  MAXIMUM_PLAYOUT_BACKLOG_MS,
   MAXIMUM_REBUILD_DEFERRAL_MS,
   SILENCE_REBUILD_GAP_MS,
   TrackPlayer,
@@ -334,7 +336,11 @@ describe("M2 — media burst decoder backpressure (SEC-10)", () => {
   }
 
   it("limits work performed in one drain tick", () => {
-    const player = bufferedPlayer(MAXIMUM_DRAIN_FRAMES_PER_CALL + 5);
+    // A burst this size is more audio than may wait to be heard, so it is not
+    // decoded at all: only the live edge reaches the decoder and the rest is
+    // counted as dropped late. The per-tick cap stays as the backstop.
+    const burst = MAXIMUM_DRAIN_FRAMES_PER_CALL + 5;
+    const player = bufferedPlayer(burst);
     let decoded = 0;
     const internals = player as unknown as {
       decodeFrame: () => void;
@@ -345,8 +351,10 @@ describe("M2 — media burst decoder backpressure (SEC-10)", () => {
 
     player.drain(1_000);
 
-    expect(decoded).toBe(MAXIMUM_DRAIN_FRAMES_PER_CALL);
-    expect(player.buffer.depth).toBe(5);
+    expect(decoded).toBe(LIVE_EDGE_FRAMES);
+    expect(decoded).toBeLessThanOrEqual(MAXIMUM_DRAIN_FRAMES_PER_CALL);
+    expect(player.buffer.depth).toBe(0);
+    expect(player.buffer.lateDrops).toBe(burst - LIVE_EDGE_FRAMES);
   });
 
   it("retains ready frames while the decoder queue is saturated", () => {
@@ -367,6 +375,290 @@ describe("M2 — media burst decoder backpressure (SEC-10)", () => {
 
     expect(decoded).toBe(0);
     expect(player.buffer.depth).toBe(3);
+  });
+});
+
+describe("M2 — playout stays at the live edge (FR3, H13)", () => {
+  const FRAME_MS = AUDIO_FRAME_DURATION_MS;
+  const BOUND_FRAMES = MAXIMUM_PLAYOUT_BACKLOG_MS / FRAME_MS;
+
+  /** A mixer that records what it is asked to do, in order. */
+  function recordingMixer() {
+    const calls: string[] = [];
+    const mixer = {
+      addTrack: () => undefined,
+      removeTrack: () => undefined,
+      pushSamples: () => calls.push("samples"),
+      setTrackActive: () => undefined,
+      setRatio: () => undefined,
+      flush: () => calls.push("flush"),
+      outputClockMs: () => measured(0),
+    } as unknown as MixerGraph;
+    return { mixer, calls };
+  }
+
+  /** A player whose decoder is replaced by a list of the sequences it was given. */
+  function livePlayer(callbacks: ConstructorParameters<typeof TrackPlayer>[3] = {}) {
+    const { mixer, calls } = recordingMixer();
+    const player = new TrackPlayer("participant", "track", mixer, callbacks);
+    const decoded: number[] = [];
+    (player as unknown as { decodeFrame: (metadata: { sequence: number }) => void }).decodeFrame = (
+      metadata,
+    ) => {
+      decoded.push(metadata.sequence);
+    };
+    const arrive = (sequence: number, at: number, endOfTurn = false) =>
+      player.accept(
+        Math.floor(sequence / 50),
+        sequence,
+        encodeAudioObject(
+          {
+            participantHash: 1,
+            mediaTimestamp: sequence * FRAME_MS,
+            sequence,
+            ...(endOfTurn ? { endOfTurn: true } : {}),
+          },
+          new Uint8Array([1, 2, 3]),
+        ),
+        at,
+      );
+    return { player, decoded, calls, arrive };
+  }
+
+  /**
+   * The session drains every player on a 20 ms timer whether or not anything
+   * arrived, so every scenario here keeps that timer running.
+   */
+  function timeline(live: ReturnType<typeof livePlayer>) {
+    let at = 0;
+    const tick = () => {
+      live.player.drain(at);
+      at += FRAME_MS;
+    };
+    return {
+      /** Frames arriving one per 20 ms. */
+      stream(first: number, count: number, endOfTurn = false): void {
+        for (let index = 0; index < count; index += 1) {
+          live.arrive(first + index, at, endOfTurn);
+          tick();
+        }
+      },
+      /** Nothing arrives: a stall, or the tail of a stream playing out. */
+      idle(ms: number): void {
+        for (let elapsed = 0; elapsed < ms; elapsed += FRAME_MS) tick();
+      },
+      /** Frames the path held back, delivered together within one tick. */
+      burst(first: number, count: number): void {
+        for (let index = 0; index < count; index += 1) live.arrive(first + index, at);
+        tick();
+      },
+    };
+  }
+
+  const range = (first: number, count: number) =>
+    Array.from({ length: count }, (_, index) => first + index);
+
+  it("plays a steady stream in full without skipping or dropping", () => {
+    const skips: number[] = [];
+    const live = livePlayer({ onSkipToLive: (_track, frames) => skips.push(frames) });
+    const call = timeline(live);
+
+    call.stream(0, 500);
+    call.idle(500);
+
+    expect(live.decoded).toEqual(range(0, 500));
+    expect(live.player.buffer.lateDrops).toBe(0);
+    expect(skips).toEqual([]);
+    expect(live.calls).not.toContain("flush");
+  });
+
+  it("absorbs a burst that fits inside the bound", () => {
+    const live = livePlayer();
+    const call = timeline(live);
+    call.stream(0, 50);
+
+    // A stall comfortably short of the bound, then what it held back at once.
+    const held = BOUND_FRAMES - 3;
+    call.idle(held * FRAME_MS);
+    call.burst(50, held);
+    call.stream(50 + held, 50);
+    call.idle(1_000);
+
+    expect(live.decoded).toEqual(range(0, 100 + held));
+    expect(live.player.buffer.lateDrops).toBe(0);
+    expect(live.calls).not.toContain("flush");
+  });
+
+  it("skips to the live edge when a stall would leave it behind, and counts every frame", () => {
+    const skips: number[] = [];
+    const live = livePlayer({ onSkipToLive: (_track, frames) => skips.push(frames) });
+    const call = timeline(live);
+    call.stream(0, 50);
+
+    // 600 ms of nothing, then the 30 frames it held back arrive together.
+    call.idle(600);
+    call.burst(50, 30);
+    call.stream(80, 100);
+    call.idle(1_000);
+
+    // The newest frames of the burst restart playout; the stale ones are gone.
+    const dropped = 30 - LIVE_EDGE_FRAMES;
+    expect(live.player.buffer.lateDrops).toBe(dropped);
+    expect(skips).toEqual([dropped]);
+    expect(live.decoded).toEqual([
+      ...range(0, 50),
+      ...range(80 - LIVE_EDGE_FRAMES, 100 + LIVE_EDGE_FRAMES),
+    ]);
+    // The discarded frames are not papered over with concealment filler,
+    // which would put the delay straight back.
+    expect(live.player.objectStats().concealedFrames).toEqual(measured(0));
+    expect(live.calls.filter((entry) => entry === "flush")).toHaveLength(1);
+  });
+
+  it("empties audio already queued for playout when a slower backlog passes the bound", () => {
+    const skips: number[] = [];
+    const live = livePlayer({ onSkipToLive: (_track, frames) => skips.push(frames) });
+    const call = timeline(live);
+    call.stream(0, 50);
+
+    // The path then delivers at five times real time for a while. Each tick
+    // alone is harmless; together they outrun what the listener can hear.
+    let sequence = 50;
+    for (let tick = 0; tick < 8; tick += 1) {
+      call.burst(sequence, 5);
+      sequence += 5;
+    }
+    call.stream(sequence, 50);
+    call.idle(1_000);
+
+    expect(skips.length).toBeGreaterThan(0);
+    expect(live.calls).toContain("flush");
+    // Counted, not silently lost. Frames flushed from the ring had already
+    // been decoded, so the two counts overlap by exactly those.
+    const total = sequence + 50;
+    const counted = skips.reduce((sum, frames) => sum + frames, 0);
+    expect(live.player.buffer.lateDrops).toBe(counted);
+    expect(live.decoded.length + counted).toBeGreaterThanOrEqual(total);
+    expect(live.decoded.slice(-50)).toEqual(range(sequence, 50));
+  });
+
+  it("hands standing delay back during a pause instead of carrying it into the next words", () => {
+    const live = livePlayer();
+    const call = timeline(live);
+    call.stream(0, 50);
+
+    // A 120 ms hiccup: six frames at once, inside the bound, so all of them
+    // are played and playout now runs about 120 ms behind.
+    call.idle(120);
+    call.burst(50, 6);
+    call.stream(56, 20);
+
+    // The speaker pauses. Frames marked as not speaking are consumed until
+    // playout is back at the live edge, then played normally again.
+    call.stream(76, 25, true);
+    call.stream(101, 50);
+    call.idle(1_000);
+
+    const speech = live.decoded.filter((sequence) => sequence < 76 || sequence >= 101);
+    const silence = live.decoded.filter((sequence) => sequence >= 76 && sequence < 101);
+    // Every spoken frame either side of the pause is played, once, in order.
+    expect(speech).toEqual([...range(0, 76), ...range(101, 50)]);
+    // Roughly the hiccup's worth of silence is given up, and no more.
+    const trimmed = 25 - silence.length;
+    expect(trimmed).toBeGreaterThanOrEqual(4);
+    expect(trimmed).toBeLessThanOrEqual(7);
+    // Counted where the inspector can show it, like every other unplayed frame.
+    expect(live.player.objectStats().trimmedSilenceFrames).toEqual(measured(trimmed));
+    expect(live.player.buffer.lateDrops).toBe(0);
+    expect(live.player.objectStats().concealedFrames).toEqual(measured(0));
+  });
+
+  it("never trims a pause while playout is already at the live edge", () => {
+    const live = livePlayer();
+    const call = timeline(live);
+    call.stream(0, 50);
+    call.stream(50, 100, true);
+    call.stream(150, 50);
+    call.idle(1_000);
+
+    expect(live.decoded).toEqual(range(0, 200));
+  });
+
+  describe("with a decoder that answers late", () => {
+    const original = {
+      AudioDecoder: (globalThis as { AudioDecoder?: unknown }).AudioDecoder,
+      EncodedAudioChunk: (globalThis as { EncodedAudioChunk?: unknown }).EncodedAudioChunk,
+    };
+
+    afterEach(() => {
+      for (const [name, value] of Object.entries(original)) {
+        if (value === undefined) Reflect.deleteProperty(globalThis, name);
+        else Object.assign(globalThis, { [name]: value });
+      }
+    });
+
+    it("discards decoder output that was submitted before a skip", () => {
+      const pending: Array<() => void> = [];
+      class SlowDecoder {
+        state = "configured";
+        decodeQueueSize = 0;
+        constructor(private readonly init: { output: (data: AudioData) => void }) {}
+        configure(): void {}
+        decode(chunk: { timestamp: number }): void {
+          pending.push(() =>
+            this.init.output({
+              timestamp: chunk.timestamp,
+              numberOfFrames: FRAME_SAMPLES,
+              copyTo: () => undefined,
+              close: () => undefined,
+            } as unknown as AudioData),
+          );
+        }
+        close(): void {
+          this.state = "closed";
+        }
+      }
+      class Chunk {
+        readonly timestamp: number;
+        constructor(init: { timestamp: number }) {
+          this.timestamp = init.timestamp;
+        }
+      }
+      Object.assign(globalThis, { AudioDecoder: SlowDecoder, EncodedAudioChunk: Chunk });
+
+      const { mixer, calls } = recordingMixer();
+      const player = new TrackPlayer("participant", "track", mixer);
+      const arrive = (sequence: number, at: number) =>
+        player.accept(
+          Math.floor(sequence / 50),
+          sequence,
+          encodeAudioObject(
+            { participantHash: 1, mediaTimestamp: sequence * FRAME_MS, sequence },
+            new Uint8Array([1, 2, 3]),
+          ),
+          at,
+        );
+
+      // Two frames go into the decoder and have not come out yet.
+      arrive(0, 0);
+      arrive(1, 20);
+      player.drain(100);
+      expect(pending).toHaveLength(2);
+
+      // The track then falls far behind and skips to live.
+      for (let index = 0; index < 30; index += 1) arrive(2 + index, 700);
+      player.drain(1_000);
+      expect(calls).toEqual(["flush"]);
+      expect(pending).toHaveLength(2 + LIVE_EDGE_FRAMES);
+
+      // Every decode now answers. The two from before the skip are stale and
+      // must not follow the flush into the ring; the live-edge frames must.
+      for (const answer of pending) answer();
+      expect(calls).toEqual([
+        "flush",
+        ...Array.from({ length: LIVE_EDGE_FRAMES }, () => "samples"),
+      ]);
+    });
   });
 });
 

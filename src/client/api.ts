@@ -1,11 +1,7 @@
 import type {
-  AiPipelineState,
   ApiError,
   CreateRoomResponse,
-  FloorReleaseResult,
-  FloorRequestResult,
   JoinRoomResponse,
-  PresenterConfiguration,
   RelayCredentialStatus,
   RoomSnapshot,
 } from "../shared/contracts";
@@ -109,103 +105,6 @@ export async function updateRouting(
   });
 }
 
-export async function addAi(
-  session: StoredSession,
-  displayName: string,
-  options: { address?: string; wakeName?: string; simulated: boolean },
-): Promise<RoomSnapshot> {
-  return post<RoomSnapshot>(roomPath(session.code, "ai"), {
-    ...credential(session),
-    displayName,
-    ...(options.address ? { address: options.address } : {}),
-    ...(options.wakeName ? { wakeName: options.wakeName } : {}),
-    simulated: options.simulated,
-  });
-}
-
-export async function removeAi(session: StoredSession, aiId: string): Promise<RoomSnapshot> {
-  return send<RoomSnapshot>(roomPath(session.code, "ai"), "DELETE", {
-    ...credential(session),
-    aiId,
-  });
-}
-
-export async function setAiPipeline(
-  session: StoredSession,
-  aiId: string,
-  pipeline: AiPipelineState,
-): Promise<RoomSnapshot> {
-  return post<RoomSnapshot>(roomPath(session.code, "ai-pipeline"), {
-    ...credential(session),
-    aiId,
-    pipeline,
-  });
-}
-
-export async function requestFloor(
-  session: StoredSession,
-  aiId: string,
-): Promise<FloorRequestResult> {
-  return post<FloorRequestResult>(roomPath(session.code, "floor"), {
-    ...credential(session),
-    aiId,
-    operation: "request",
-  });
-}
-
-export async function releaseFloor(
-  session: StoredSession,
-  aiId: string,
-  turnId: string,
-): Promise<FloorReleaseResult> {
-  return post<FloorReleaseResult>(roomPath(session.code, "floor"), {
-    ...credential(session),
-    aiId,
-    turnId,
-    operation: "release",
-  });
-}
-
-export async function cancelFloorRequest(
-  session: StoredSession,
-  aiId: string,
-): Promise<RoomSnapshot> {
-  return post<RoomSnapshot>(roomPath(session.code, "floor"), {
-    ...credential(session),
-    aiId,
-    operation: "cancel",
-  });
-}
-
-export async function setAiToAi(
-  session: StoredSession,
-  operation: "enable" | "disable" | "reset",
-): Promise<RoomSnapshot> {
-  return post<RoomSnapshot>(roomPath(session.code, "ai-to-ai"), {
-    ...credential(session),
-    operation,
-  });
-}
-
-export async function recordAiToAiTurn(
-  session: StoredSession,
-): Promise<{ allowed: boolean; room: RoomSnapshot }> {
-  return post<{ allowed: boolean; room: RoomSnapshot }>(roomPath(session.code, "ai-to-ai"), {
-    ...credential(session),
-    operation: "turn",
-  });
-}
-
-export async function configurePresenter(
-  session: StoredSession,
-  configuration: PresenterConfiguration,
-): Promise<RoomSnapshot> {
-  return post<RoomSnapshot>(roomPath(session.code, "presenter"), {
-    ...credential(session),
-    ...configuration,
-  });
-}
-
 /**
  * §8 link separation: the control-plane socket URL carries no sensitive credentials.
  * Authentication is performed in the initial WebSocket message.
@@ -260,12 +159,8 @@ function credential(session: StoredSession): { participantId: string; rejoinToke
 }
 
 async function post<T>(input: string, body: unknown): Promise<T> {
-  return send<T>(input, "POST", body);
-}
-
-async function send<T>(input: string, method: string, body: unknown): Promise<T> {
   return request<T>(input, {
-    method,
+    method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });

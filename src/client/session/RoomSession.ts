@@ -1,11 +1,8 @@
 import type {
-  AiPipelineState,
   DiscoveryMechanism,
-  FloorRequestResult,
   Participant,
   RoomEvent,
   RoomSnapshot,
-  RoutingPreference,
 } from "../../shared/contracts";
 import { ROUTING_CHANGE_BUDGET_MS } from "../../shared/contracts";
 import type { FailureCode } from "../../shared/failures";
@@ -18,18 +15,7 @@ import {
   roomNamespace,
   trackKey,
 } from "../../shared/tracks";
-import { type AddressOutcome, AiDirector, type BargeInResult } from "../ai/AiDirector";
-import { ScriptedResponder } from "../ai/ScriptedResponder";
-import {
-  cancelFloorRequest,
-  fetchRoom,
-  releaseFloor,
-  requestFloor,
-  roomEventsUrl,
-  type StoredSession,
-  setAiPipeline,
-  updateRouting,
-} from "../api";
+import { fetchRoom, roomEventsUrl, type StoredSession, updateRouting } from "../api";
 import { CaptureController } from "../audio/CaptureController";
 import {
   DegradationLadder,
@@ -80,7 +66,7 @@ export type SessionPhase =
   | { name: "reconnecting"; attempt: number; nextAttemptInMs: number }
   /** Room and inspector usable, live audio blocked by a named §10 failure. */
   | { name: "blocked"; failure: FailureCode }
-  /** FR5: needs the presenter's retry action. */
+  /** FR5: needs the participant's retry action. */
   | { name: "terminal"; failure: FailureCode }
   | { name: "left" };
 
@@ -106,7 +92,8 @@ export interface SessionMetrics {
   /** §10.5: frames synthesised by packet loss concealment. */
   concealedFrames: Measurement<number>;
   comfortNoiseFrames: Measurement<number>;
-  lastBargeInMs: Measurement<number>;
+  /** Not-speaking frames consumed unplayed to hand standing delay back at a pause. */
+  trimmedSilenceFrames: Measurement<number>;
   lastRoutingChangeMs: Measurement<number>;
   reconnects: Measurement<number>;
   dtxEnabled: Measurement<boolean>;
@@ -118,7 +105,7 @@ export interface SessionMetrics {
   publishedObjectsPerSecond: Measurement<number>;
   objectsPerSecond: Measurement<number>;
   meanPublishedObjectBytes: Measurement<number>;
-  /** Mean complete demo audio object size, including the application header. */
+  /** Mean complete audio object size, including the application header. */
   meanObjectBytes: Measurement<number>;
   lastPublishedObjectId: Measurement<number>;
   lastSubscribedObjectId: Measurement<number>;
@@ -148,7 +135,7 @@ export type CaptureMode =
   | { name: "publishing" }
   /** Listening and inspecting continue; nothing is published from here. */
   | { name: "listen_only"; failure: FailureCode; reason: string }
-  /** A device appeared while in listen-only; the presenter is offered calibration. */
+  /** A device appeared while in listen-only; the participant is offered calibration. */
   | { name: "listen_only_device_available"; reason: string };
 
 export type TrackSubscriptionStatus = "unsubscribed" | "subscribing" | "waiting" | "subscribed";
@@ -186,8 +173,6 @@ export interface SessionState {
 
 export interface RoomSessionOptions {
   session: StoredSession;
-  /** Presenter simulation: labelled, and never a substitute for transport. */
-  presenterMode: boolean;
   now?: () => number;
 }
 
@@ -199,7 +184,14 @@ const OBJECT_RATE_INTERVAL_MS = 1_000;
 const CONTROL_RETRY_BASE_MS = 250;
 const CONTROL_RETRY_MAX_MS = 5_000;
 const STABLE_TRANSPORT_MS = 5_000;
-export const SUBSCRIPTION_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000, 5_000, 5_000] as const;
+/** Quick attempts first: most participants start audio within moments of each other. */
+export const SUBSCRIPTION_RETRY_DELAYS_MS = [500, 1_000, 2_000] as const;
+/**
+ * Then a steady check for as long as the track is wanted. A participant may
+ * start audio at any point in the call, and the relay is not relied upon to
+ * announce it, so this interval bounds how long their first words go unheard.
+ */
+export const SUBSCRIPTION_STEADY_RETRY_MS = 2_000;
 
 interface SubscriptionRetry {
   attempt: number;
@@ -208,8 +200,13 @@ interface SubscriptionRetry {
   publisherNotReady: boolean;
 }
 
-export function subscriptionRetryDelay(attempt: number): number | null {
-  return SUBSCRIPTION_RETRY_DELAYS_MS[attempt - 1] ?? null;
+export function subscriptionRetryDelay(attempt: number): number {
+  return SUBSCRIPTION_RETRY_DELAYS_MS[attempt - 1] ?? SUBSCRIPTION_STEADY_RETRY_MS;
+}
+
+/** Past the quick attempts, a check that finds no publisher is not worth an event. */
+function isSteadyRetry(retry: SubscriptionRetry | undefined): boolean {
+  return retry?.publisherNotReady === true && retry.attempt >= SUBSCRIPTION_RETRY_DELAYS_MS.length;
 }
 
 /** Only an indeterminate relay outage benefits from the bounded retry policy. */
@@ -218,8 +215,6 @@ export function isRetryableTransportFailure(failure: FailureCode): boolean {
 }
 
 export class RoomSession {
-  readonly director = new AiDirector();
-  readonly scripted = new ScriptedResponder();
   readonly telemetry = new SessionTelemetry();
 
   private readonly log: SessionEventLog;
@@ -248,9 +243,6 @@ export class RoomSession {
   private readonly objectRates = new ObjectRateWindow();
   private readonly reconnection = new ReconnectionPolicy();
   private readonly players = new Map<string, TrackPlayer>();
-  private readonly floorTurnIds = new Map<string, string>();
-  private readonly floorRequests = new Map<string, Promise<FloorRequestResult>>();
-  private readonly cancelledFloorAddresses = new Set<string>();
   private readonly subscriptionIntent = new Map<string, boolean>();
   private readonly subscriptionRetries = new Map<string, SubscriptionRetry>();
   private readonly subscriptionsOpening = new Set<string>();
@@ -265,11 +257,6 @@ export class RoomSession {
   private phase: SessionPhase = { name: "idle" };
   private room: RoomSnapshot | null = null;
   private readonly participantsById = new Map<string, Participant>();
-  private readonly aiParticipants: Participant[] = [];
-  private readonly hearsMeByHumanAndAi = new Map<string, Map<string, boolean>>();
-  // ⚡ Bolt Optimization: Pre-computed list of listening AIs per human participant
-  // updated on snapshot/routing changes to bypass Map lookups on 50Hz audio object hot path.
-  private readonly listeningAisByHuman = new Map<string, string[]>();
   private observedDiscovery: DiscoveryMechanism | null = null;
   private captureMode: CaptureMode = { name: "idle" };
   private network: ProbeResult = notRunProbe("The relay reachability probe has not started.");
@@ -297,7 +284,6 @@ export class RoomSession {
   private startedAt: number | null = null;
   private transportReadyAt: number | null = null;
   private firstAudioAt: number | null = null;
-  private lastBargeIn: BargeInResult | null = null;
   private lastRoutingChangeMs: number | null = null;
   private reconnects = 0;
   private ladderTimer: ReturnType<typeof setInterval> | null = null;
@@ -737,7 +723,7 @@ export class RoomSession {
     }
   }
 
-  /** FR5: the presenter's explicit retry after a terminal failure. */
+  /** FR5: the participant's explicit retry after a terminal failure. */
   async retry(): Promise<void> {
     this.reconnection.reset();
     this.failures = [];
@@ -793,7 +779,7 @@ export class RoomSession {
     // transient user activation as the Start/Resume button.
     const captureStart = this.capture.start({
       onEncodedFrame: (frame) => this.publishFrame(frame),
-      onOnset: () => void this.onHumanOnset(),
+      onOnset: () => this.emit(),
       onRelease: () => this.emit(),
       onError: (error) => {
         this.raise("audio_behind");
@@ -867,7 +853,7 @@ export class RoomSession {
     if (!room) return;
 
     // §6.3: one group is one second of audio, giving frequent recovery points
-    // and a natural cancellation unit for barge-in.
+    // and a natural cancellation unit.
     const now = this.now();
     if (this.groupStartedAt === 0 || now - this.groupStartedAt >= 1_000) {
       this.currentGroup += 1;
@@ -929,196 +915,17 @@ export class RoomSession {
   }
 
   /**
-   * H6: a human onset cancels the addressed AI's turn, closes its group and
-   * publishes a cancellation marker; receivers discard the rest of that group.
-   */
-  private async onHumanOnset(): Promise<void> {
-    const onsetAt = this.now();
-    const waiting = [...this.director.waiting];
-    const result = this.director.bargeIn(onsetAt);
-    if (!result) {
-      this.emit();
-      return;
-    }
-
-    let discarded = 0;
-    for (const player of this.players.values()) {
-      if (player.participantId !== result.aiId) continue;
-      discarded += player.cancelGroup(result.groupId);
-    }
-    this.lastBargeIn = result;
-    this.log.record(
-      "barge_in",
-      `Stopped in ${result.latencyMs} ms (budget ${result.withinBudget ? "met" : "missed"}); ${discarded} queued objects discarded`,
-      { subject: result.aiId },
-    );
-    this.telemetry.record({
-      type: "barge_in",
-      participantId: result.aiId,
-      value: result.latencyMs,
-    });
-    await this.setPipeline(result.aiId, "interrupted");
-    for (const queuedAiId of waiting) {
-      await this.floorRequests.get(queuedAiId)?.catch(() => undefined);
-      try {
-        this.applyRoom(await cancelFloorRequest(this.options.session, queuedAiId));
-        await this.setPipeline(queuedAiId, "listening");
-      } catch {
-        this.log.record("failure", "The queued floor request could not be cancelled.", {
-          subject: queuedAiId,
-        });
-      }
-    }
-    await this.floorRequests.get(result.aiId)?.catch(() => undefined);
-    const turnId = this.floorTurnIds.get(result.aiId);
-    this.floorTurnIds.delete(result.aiId);
-    if (turnId) {
-      try {
-        this.applyRoom((await releaseFloor(this.options.session, result.aiId, turnId)).room);
-      } catch {
-        this.log.record("failure", "The interrupted floor turn could not be released.", {
-          subject: result.aiId,
-        });
-      }
-    }
-    this.emit();
-  }
-
-  private async acquireFloor(aiId: string): Promise<FloorRequestResult | null> {
-    const request = requestFloor(this.options.session, aiId);
-    this.floorRequests.set(aiId, request);
-    try {
-      const result = await request;
-      this.applyRoom(result.room);
-      if (result.granted && result.turnId) this.floorTurnIds.set(aiId, result.turnId);
-      return result;
-    } catch {
-      this.log.record("failure", "The AI floor request was refused.", { subject: aiId });
-      return null;
-    } finally {
-      if (this.floorRequests.get(aiId) === request) this.floorRequests.delete(aiId);
-    }
-  }
-
-  /** H5: the presenter addressing one AI. Nothing else starts a turn. */
-  async address(aiId: string): Promise<AddressOutcome> {
-    this.cancelledFloorAddresses.delete(aiId);
-    const outcome = this.director.address(aiId, this.options.session.participantId, "human");
-    if (outcome.result === "queued") {
-      // FR4: the second addressed AI shows Thinking and waits its turn.
-      const grant = await this.acquireFloor(aiId);
-      if (!grant || grant.granted || this.cancelledFloorAddresses.has(aiId)) {
-        this.director.cancelQueued(aiId);
-        if (grant?.turnId && !this.cancelledFloorAddresses.has(aiId)) {
-          await releaseFloor(this.options.session, aiId, grant.turnId).catch(() => undefined);
-          this.floorTurnIds.delete(aiId);
-        }
-        return { result: "refused", reason: "unavailable" };
-      }
-      await this.setPipeline(aiId, "thinking");
-      this.log.record(
-        "simulation",
-        `Queued behind the speaking AI at position ${outcome.position}`,
-        {
-          subject: aiId,
-          simulated: true,
-        },
-      );
-    }
-    if (outcome.result === "speaking") {
-      const grant = await this.acquireFloor(aiId);
-      if (
-        !grant?.granted ||
-        !grant.turnId ||
-        this.director.speaking?.aiId !== aiId ||
-        this.cancelledFloorAddresses.has(aiId)
-      ) {
-        this.director.endTurn(aiId);
-        if (grant && !grant.granted) {
-          await cancelFloorRequest(this.options.session, aiId).catch(() => undefined);
-        }
-        if (grant?.turnId && !this.cancelledFloorAddresses.has(aiId)) {
-          await releaseFloor(this.options.session, aiId, grant.turnId).catch(() => undefined);
-          this.floorTurnIds.delete(aiId);
-        }
-        return { result: "refused", reason: "unavailable" };
-      }
-      await this.setPipeline(aiId, "speaking");
-      this.log.record("simulation", "Addressed directly; scripted turn started", {
-        subject: aiId,
-        simulated: true,
-      });
-    }
-    if (outcome.result === "refused") {
-      this.log.record("simulation", `Address refused: ${outcome.reason}`, {
-        subject: aiId,
-        simulated: true,
-      });
-      if (outcome.reason === "turn_cap") this.raise("ai_loop_capped");
-    }
-    this.emit();
-    return outcome;
-  }
-
-  async endTurn(aiId: string): Promise<void> {
-    const wasSpeaking = this.director.speaking?.aiId === aiId;
-    const wasQueued = this.director.waiting.includes(aiId);
-    if (!wasSpeaking && !wasQueued) return;
-    this.cancelledFloorAddresses.add(aiId);
-    await this.floorRequests.get(aiId)?.catch(() => undefined);
-    if (wasQueued) {
-      this.director.cancelQueued(aiId);
-      try {
-        this.applyRoom(await cancelFloorRequest(this.options.session, aiId));
-      } catch {
-        this.log.record("failure", "The queued floor request could not be cancelled.", {
-          subject: aiId,
-        });
-      }
-      await this.setPipeline(aiId, "listening");
-      this.cancelledFloorAddresses.delete(aiId);
-      this.emit();
-      return;
-    }
-
-    const promoted = this.director.endTurn(aiId);
-    const turnId = this.floorTurnIds.get(aiId);
-    this.floorTurnIds.delete(aiId);
-    if (turnId) {
-      try {
-        const released = await releaseFloor(this.options.session, aiId, turnId);
-        this.applyRoom(released.room);
-        if (promoted?.aiId === released.room.floor.holderId && released.nextTurnId) {
-          this.floorTurnIds.set(promoted.aiId, released.nextTurnId);
-          await this.setPipeline(promoted.aiId, "speaking");
-        }
-      } catch {
-        this.log.record("failure", "The floor turn could not be released.", { subject: aiId });
-      }
-    }
-    await this.setPipeline(aiId, "listening");
-    this.cancelledFloorAddresses.delete(aiId);
-    this.emit();
-  }
-
-  /**
    * H9 and FR8: a routing change is a subscription change, not a filter, and it
    * must take effect within 500 ms and show in the inspector.
    */
   async changeRouting(aiId: string, hearsMe: boolean, iHearIt: boolean): Promise<void> {
     const requestedAt = this.now();
-    const previous = this.routingFor(aiId);
     const room = await updateRouting(this.options.session, aiId, hearsMe, iHearIt);
     this.applyRoom(room);
     await this.reconcileSubscriptions();
     const elapsed = this.now() - requestedAt;
     this.lastRoutingChangeMs = elapsed;
 
-    if (previous?.hearsMe && !hearsMe) {
-      // The AI stops receiving this human from now on, which is what makes
-      // "it cannot answer" true rather than performed.
-      this.scripted.resetHeard(aiId, this.options.session.participantId);
-    }
     this.log.record(
       "routing_change",
       `hears me ${hearsMe ? "on" : "off"}, I hear it ${iHearIt ? "on" : "off"} in ${elapsed} ms${
@@ -1214,6 +1021,15 @@ export class RoomSession {
               { subject: participantId },
             );
           },
+          onSkipToLive: (_trackId, frames) => {
+            // §10.5: stale audio is dropped and counted so latency stays bounded.
+            this.raise("audio_behind");
+            this.log.record(
+              "degradation",
+              `${frames} stale frames dropped; playout skipped to the live edge`,
+              { subject: participantId },
+            );
+          },
           onError: (_trackId, error) => {
             this.raise("audio_behind");
             this.log.record("failure", error.message, { subject: participantId });
@@ -1225,14 +1041,24 @@ export class RoomSession {
       if (this.uncorrectableDriftParticipants.has(participantId)) {
         player.requireDriftRecovery();
       }
+      // A steady check for a participant who has not started audio repeats
+      // for as long as they stay silent. Only its outcome is worth an event.
+      const quiet = isSteadyRetry(retry);
       this.subscriptionsOpening.add(participantId);
-      this.log.record("subscribe", `audio/${participantId}`, { subject: participantId });
-      this.emit();
+      if (!quiet) {
+        this.log.record("subscribe", `audio/${participantId}`, { subject: participantId });
+        this.emit();
+      }
 
       try {
         const stream = await this.transport.subscribe(track);
         this.subscriptionsOpening.delete(participantId);
         this.subscriptionRetries.delete(participantId);
+        if (quiet) {
+          this.log.record("subscribe", `audio/${participantId} now publishing`, {
+            subject: participantId,
+          });
+        }
         if (
           !this.subscribableParticipants().some((participant) => participant.id === participantId)
         ) {
@@ -1248,21 +1074,23 @@ export class RoomSession {
         player.close();
         const reason = error instanceof Error ? error.message : "Subscribe failed.";
         if (isTrackNotFoundError(error)) {
-          const attempt = (retry?.attempt ?? 0) + 1;
+          const attempt = (retry?.publisherNotReady ? retry.attempt : 0) + 1;
           const delayMs = subscriptionRetryDelay(attempt);
           this.subscriptionRetries.set(participantId, {
             attempt,
-            nextAttemptAt: delayMs === null ? null : this.now() + delayMs,
+            nextAttemptAt: this.now() + delayMs,
             reason,
             publisherNotReady: true,
           });
-          this.log.record(
-            "subscribe",
-            delayMs === null
-              ? `${reason} Automatic retries stopped after ${attempt} attempts; use the track control to retry.`
-              : `${reason} Publisher not ready; attempt ${attempt + 1} in ${delayMs} ms.`,
-            { subject: participantId },
-          );
+          if (!quiet) {
+            this.log.record(
+              "subscribe",
+              attempt < SUBSCRIPTION_RETRY_DELAYS_MS.length
+                ? `${reason} Publisher not ready; attempt ${attempt + 1} in ${delayMs} ms.`
+                : `${reason} Publisher not ready; checking every ${SUBSCRIPTION_STEADY_RETRY_MS} ms until it publishes.`,
+              { subject: participantId },
+            );
+          }
         } else {
           this.subscriptionRetries.set(participantId, {
             attempt: 1,
@@ -1286,13 +1114,7 @@ export class RoomSession {
     const participant =
       this.participantsById.get(participantId) ??
       this.room?.participants.find((candidate) => candidate.id === participantId);
-    if (
-      !participant ||
-      participant.id === this.options.session.participantId ||
-      participant.simulated
-    ) {
-      return;
-    }
+    if (!participant || participant.id === this.options.session.participantId) return;
     this.subscriptionIntent.set(participantId, enabled);
     persistSubscriptionIntent(this.options.session, this.subscriptionIntent);
     this.subscriptionRetries.delete(participantId);
@@ -1379,9 +1201,6 @@ export class RoomSession {
         const { done, value } = await reader.read();
         if (done || !value) return;
         player.accept(value.groupId, value.objectId, value.payload, this.now());
-        // Feeds the scripted responder only for pairs where consent is on, so
-        // "Partial context" reflects what the AI actually received.
-        this.noteScriptedContext(participantId);
       }
     } catch (error) {
       this.raise("relay_failed");
@@ -1390,21 +1209,6 @@ export class RoomSession {
       });
     } finally {
       reader.releaseLock();
-    }
-  }
-
-  // ⚡ Bolt Optimization: Use pre-computed listeningAisByHuman map to avoid
-  // participant role checks, outer map lookups, and un-subscribed AI iterations
-  // on every 20ms audio frame arrival (50Hz per track).
-  private noteScriptedContext(fromParticipantId: string): void {
-    const listeningAis = this.listeningAisByHuman.get(fromParticipantId);
-    if (!listeningAis) return;
-
-    for (let i = 0; i < listeningAis.length; i++) {
-      const aiId = listeningAis[i];
-      if (aiId) {
-        this.scripted.noteHeardUtterance(aiId, fromParticipantId);
-      }
     }
   }
 
@@ -1418,7 +1222,6 @@ export class RoomSession {
     return room.participants.filter((participant) => {
       if (participant.id === viewerId) return false;
       if (participant.state === "left") return false;
-      if (participant.simulated) return false;
       if (paused.has(trackKey(audioTrack(room.code, participant.id)))) return false;
       if (participant.role !== "ai") return this.subscriptionIntent.get(participant.id) ?? true;
       return viewerRouting.get(participant.id) ?? true;
@@ -1426,7 +1229,7 @@ export class RoomSession {
   }
 
   /**
-   * Room namespace interest defaults on for every other real participant.
+   * Room namespace interest defaults on for every other participant.
    * Explicit human and AI listening controls remain authoritative, including
    * when the relay offers a publisher-initiated subscription via PUBLISH.
    */
@@ -1453,10 +1256,7 @@ export class RoomSession {
     const viewerId = this.options.session.participantId;
     const viewerRouting = this.viewerRouting(room.routing ?? [], viewerId);
     return (room.participants ?? [])
-      .filter(
-        (participant) =>
-          participant.id !== viewerId && participant.state !== "left" && !participant.simulated,
-      )
+      .filter((participant) => participant.id !== viewerId && participant.state !== "left")
       .map((participant) => {
         const intent = this.subscriptionIntentFor(participant, viewerRouting);
         if (!intent) {
@@ -1475,6 +1275,17 @@ export class RoomSession {
             detail: "The relay accepted this track subscription.",
           };
         }
+        const retry = this.subscriptionRetries.get(participant.id);
+        if (retry?.publisherNotReady) {
+          // Stays put while a check is in flight, so the card does not flicker.
+          return {
+            participantId: participant.id,
+            intent,
+            status: "waiting",
+            detail:
+              "Not publishing audio yet. Their track is checked every few seconds and starts on its own.",
+          };
+        }
         if (this.subscriptionsOpening.has(participant.id)) {
           return {
             participantId: participant.id,
@@ -1483,16 +1294,12 @@ export class RoomSession {
             detail: "Waiting for the relay to answer SUBSCRIBE.",
           };
         }
-        const retry = this.subscriptionRetries.get(participant.id);
         if (retry) {
           return {
             participantId: participant.id,
             intent,
             status: "waiting",
-            detail:
-              retry.nextAttemptAt === null
-                ? `${retry.reason} Automatic retries are paused; switch the control off and on to retry.`
-                : `${retry.reason} Retrying with bounded backoff.`,
+            detail: `${retry.reason} Automatic retries are paused; switch the control off and on to retry.`,
           };
         }
         return {
@@ -1692,9 +1499,6 @@ export class RoomSession {
         void this.reconcileSubscriptions();
         break;
       case "participant_changed":
-        // FR4: an AI waits rather than answering on a reconnecting human.
-        if (event.state === "reconnecting") this.director.suspendHuman(event.participantId);
-        if (event.state === "connected") this.director.resumeHuman(event.participantId);
         if (event.state !== "connected") this.raise("participant_disconnected");
         void this.refresh();
         break;
@@ -1725,74 +1529,12 @@ export class RoomSession {
   }
 
   private applyRoom(room: RoomSnapshot): void {
-    const localTurn = this.director.speaking;
-    if (
-      localTurn &&
-      this.floorTurnIds.has(localTurn.aiId) &&
-      room.floor.holderId !== localTurn.aiId
-    ) {
-      this.director.clearTurns();
-      this.log.record("failure", "The AI floor turn expired or was replaced.", {
-        subject: localTurn.aiId,
-      });
-    }
-    for (const aiId of this.floorTurnIds.keys()) {
-      if (aiId !== room.floor.holderId) this.floorTurnIds.delete(aiId);
-    }
     this.room = this.observedDiscovery
       ? { ...room, transport: { ...room.transport, discovery: this.observedDiscovery } }
       : room;
     this.participantsById.clear();
-    this.aiParticipants.length = 0;
     for (const participant of room.participants) {
       this.participantsById.set(participant.id, participant);
-      if (participant.role === "ai") {
-        this.aiParticipants.push(participant);
-        this.director.register(participant.id, "hold_to_ask");
-        this.director.setAvailable(participant.id, participant.pipeline !== "unavailable");
-      }
-    }
-
-    this.hearsMeByHumanAndAi.clear();
-    for (const row of room.routing ?? []) {
-      let aiMap = this.hearsMeByHumanAndAi.get(row.humanId);
-      if (!aiMap) {
-        aiMap = new Map<string, boolean>();
-        this.hearsMeByHumanAndAi.set(row.humanId, aiMap);
-      }
-      if (!aiMap.has(row.aiId)) {
-        aiMap.set(row.aiId, row.hearsMe);
-      }
-    }
-
-    this.listeningAisByHuman.clear();
-    for (const [humanId, aiMap] of this.hearsMeByHumanAndAi) {
-      if (this.participantsById.get(humanId)?.role !== "human") continue;
-      const listeningAis: string[] = [];
-      for (const [aiId, hearsMe] of aiMap) {
-        if (hearsMe && this.participantsById.get(aiId)?.role === "ai") {
-          listeningAis.push(aiId);
-        }
-      }
-      if (listeningAis.length > 0) {
-        this.listeningAisByHuman.set(humanId, listeningAis);
-      }
-    }
-
-    this.director.setAiToAi(room.aiToAi.enabled);
-  }
-
-  private routingFor(aiId: string): RoutingPreference | undefined {
-    return this.room?.routing.find(
-      (row) => row.aiId === aiId && row.humanId === this.options.session.participantId,
-    );
-  }
-
-  private async setPipeline(aiId: string, pipeline: AiPipelineState): Promise<void> {
-    try {
-      this.applyRoom(await setAiPipeline(this.options.session, aiId, pipeline));
-    } catch {
-      this.log.record("failure", "The AI pipeline state could not be recorded.", { subject: aiId });
     }
   }
 
@@ -1810,9 +1552,6 @@ export class RoomSession {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    this.floorTurnIds.clear();
-    this.floorRequests.clear();
-    this.cancelledFloorAddresses.clear();
     if (this.ladderTimer) clearInterval(this.ladderTimer);
     if (this.drainTimer) clearInterval(this.drainTimer);
     if (this.objectRateTimer) clearInterval(this.objectRateTimer);
@@ -1834,9 +1573,6 @@ export class RoomSession {
     this.ladder.reset();
 
     this.participantsById.clear();
-    this.aiParticipants.length = 0;
-    this.hearsMeByHumanAndAi.clear();
-    this.listeningAisByHuman.clear();
     this.closePlayers();
     this.devices.stop();
     await this.capture.stop();
@@ -1900,9 +1636,11 @@ export class RoomSession {
     let hasCancelledDrops = false;
     let hasConcealedFrames = false;
     let hasComfortNoiseFrames = false;
+    let hasTrimmedSilenceFrames = false;
     let cancelledDrops = 0;
     let concealedFrames = 0;
     let comfortNoiseFrames = 0;
+    let trimmedSilenceFrames = 0;
     let lateDrops = 0;
     let playableObjects = 0;
 
@@ -1941,6 +1679,10 @@ export class RoomSession {
       if (entry.comfortNoiseFrames.exposed) {
         hasComfortNoiseFrames = true;
         comfortNoiseFrames += entry.comfortNoiseFrames.value;
+      }
+      if (entry.trimmedSilenceFrames.exposed) {
+        hasTrimmedSilenceFrames = true;
+        trimmedSilenceFrames += entry.trimmedSilenceFrames.value;
       }
       if (entry.objects.exposed) playableObjects += entry.objects.value;
 
@@ -2035,10 +1777,7 @@ export class RoomSession {
       cancelledDrops: aggregate(cancelledDrops, hasCancelledDrops),
       concealedFrames: aggregate(concealedFrames, hasConcealedFrames),
       comfortNoiseFrames: aggregate(comfortNoiseFrames, hasComfortNoiseFrames),
-      lastBargeInMs:
-        this.lastBargeIn === null
-          ? notExposed("No barge-in has occurred in this session.")
-          : measured(this.lastBargeIn.latencyMs),
+      trimmedSilenceFrames: aggregate(trimmedSilenceFrames, hasTrimmedSilenceFrames),
       lastRoutingChangeMs:
         this.lastRoutingChangeMs === null
           ? notExposed("No routing change has occurred in this session.")

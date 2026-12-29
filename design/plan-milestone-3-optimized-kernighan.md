@@ -1,6 +1,6 @@
 # Milestone 3 — §11.4 Gate 3: multi-agent AI orchestration, floor control and fault isolation
 
-> **Status:** Forward-looking architectural plan (unbuilt). Milestones 1 and 2 are built in code; Milestone 3 represents proposed next steps and vision targets. This plan was drafted against an earlier revision, so recheck source references and bug descriptions before implementation.
+> **Status:** Forward-looking architectural plan (unbuilt). Milestones 1 and 2 are built in code; Milestone 3 represents proposed next steps and vision targets. This plan was drafted against an earlier revision, so recheck source references and bug descriptions before implementation. In particular, presenter simulation, `ScriptedResponder`, `AiDirector` and the demo-script runner were removed on 29 December 2026: where this plan builds on them, the starting point is now the room service's AI participant, consent and floor model alone.
 
 ## Next steps and vision statements: Milestone 3 Implementation Blueprint
 

@@ -641,21 +641,6 @@ input::placeholder {
   outline: 2px solid var(--cyan);
   outline-offset: 2px;
 }
-.ask-button {
-  width: 100%;
-  min-height: 38px;
-  border: 0;
-  background: var(--cyan);
-  color: #061011;
-  font: 12px var(--mono);
-  margin-top: 5px;
-}
-.ask-button:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-  background: #1c2225;
-  color: var(--muted);
-}
 .routing-controls small {
   display: block;
   padding: 5px 4px 1px;
@@ -783,9 +768,6 @@ input::placeholder {
 .graph-node--human {
   stroke: var(--coral);
 }
-.graph-node--simulated {
-  stroke-dasharray: 2 2;
-}
 .graph-details {
   margin-top: 14px;
   border-top: 1px solid var(--line);
@@ -862,51 +844,6 @@ input::placeholder {
 }
 .event-stream b {
   color: var(--green);
-}
-
-.presenter-health {
-  min-height: 106px;
-  display: grid;
-  grid-template-columns: 150px repeat(5, 1fr) auto;
-  border-top: 1px solid var(--line-strong);
-}
-.presenter-health h2,
-.health-item,
-.presenter-health button {
-  margin: 0;
-  padding: 18px 20px;
-  border-right: 1px solid var(--line);
-}
-.presenter-health h2 {
-  font: 14px var(--mono);
-}
-.health-item {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  font: 11px var(--mono);
-}
-.health-item b {
-  font-weight: 400;
-}
-.health-item span {
-  color: var(--muted);
-}
-.health-item i {
-  display: inline-block;
-  width: 10px;
-  height: 10px;
-  margin-right: 8px;
-  background: var(--green);
-}
-.health-item i.amber {
-  background: var(--amber);
-}
-.presenter-health button {
-  border: 0;
-  background: transparent;
-  color: var(--cyan);
-  font: 11px var(--mono);
 }
 .room-join-gate {
   max-width: 620px;
@@ -1163,9 +1100,6 @@ input::placeholder {
     color: white;
     font-size: 22px;
   }
-  .presenter-health {
-    display: none;
-  }
   .mobile-inspector-button {
     display: block;
     position: fixed;
@@ -1193,8 +1127,8 @@ input::placeholder {
 }
 
 /* ---------------------------------------------------------------------------
-   H1-H16 surfaces: measurements, failure states, pinned configuration,
-   degradation, presenter controls and the demo script.
+   H1-H16 surfaces: measurements, failure states, pinned configuration and
+   degradation.
    --------------------------------------------------------------------------- */
 
 /* H15: an unobservable figure must never look like a measured one. */
@@ -1539,9 +1473,6 @@ input::placeholder {
 .participant-card__labels .label--ai {
   color: var(--green);
 }
-.participant-card__labels .label--simulated {
-  color: var(--amber);
-}
 .participant-card__labels code {
   font: 10px var(--mono);
   color: var(--muted);
@@ -1595,9 +1526,9 @@ input::placeholder {
 }
 /*
  * §4.2: every participant stays reachable regardless of count. The waveform is
- * decoration and can go, but the routing toggles and the hold-to-ask control
- * are H5 and H9 — hiding them in the compact grid would remove the demo's
- * central controls at exactly the membership the demo is about.
+ * decoration and can go, but the routing toggles are H5 — hiding them in the
+ * compact grid would remove the room's central controls at exactly the
+ * membership where they matter most.
  */
 .participant-grid--compact .waveform {
   display: none;
@@ -1683,182 +1614,20 @@ input::placeholder {
   font-size: 11px;
   line-height: 1.6;
 }
-.event-stream li.event--simulated {
-  color: var(--amber);
+.event-stream__export {
+  margin-top: 12px;
+  padding: 6px 11px;
+  border: 1px solid var(--line-strong);
+  background: transparent;
+  color: var(--cyan);
+  font: 11px var(--mono);
+  cursor: pointer;
 }
-.event-stream li em {
-  margin-left: auto;
-  font: 9px var(--mono);
-  text-transform: uppercase;
-  color: var(--amber);
+.event-stream__export:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
 }
 .event-stream li.empty {
   color: var(--muted);
   font-style: italic;
-}
-
-/* Presenter surfaces */
-.presenter-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 14px;
-  padding: 12px 0 0;
-  border-top: 1px solid var(--line);
-  margin-top: 4px;
-}
-.presenter-controls label {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font: 11px var(--mono);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--muted);
-}
-.presenter-controls input[type="number"] {
-  width: 58px;
-  padding: 5px 7px;
-  border: 1px solid var(--line);
-  background: #0a0d0f;
-  color: inherit;
-  font-family: var(--mono);
-}
-.turn-counter {
-  font: 11px var(--mono);
-  color: var(--muted);
-}
-.turn-counter--capped {
-  color: var(--coral);
-}
-.simulation-config {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 14px;
-  margin: 18px 0 0;
-  padding: 13px 15px;
-  border: 1px solid var(--line);
-}
-.simulation-config legend {
-  padding: 0 6px;
-  font: 10px var(--mono);
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--muted);
-}
-.simulation-config label {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font: 11px var(--mono);
-  text-transform: uppercase;
-  color: var(--muted);
-}
-.simulation-config input {
-  width: 58px;
-  padding: 5px 7px;
-  border: 1px solid var(--line);
-  background: #0a0d0f;
-  color: inherit;
-  font-family: var(--mono);
-}
-.simulation-config p {
-  flex: 1 1 100%;
-  margin: 4px 0 0;
-  color: var(--muted);
-  font-size: 11px;
-}
-
-/* H16 */
-.demo-script {
-  margin: 0 26px 26px;
-  padding: 16px 18px;
-  border: 1px solid var(--line);
-  background: var(--panel);
-}
-.demo-script .gate {
-  font: 11px var(--mono);
-  color: var(--muted);
-}
-.demo-script .gate--met {
-  color: var(--green);
-}
-.demo-script__current {
-  margin: 12px 0;
-  padding: 12px 14px;
-  border-left: 2px solid var(--cyan);
-  background: #0b1416;
-}
-.demo-script__current p {
-  margin: 6px 0 0;
-  font-size: 13px;
-}
-.demo-script__verification {
-  color: var(--muted);
-  font-size: 11px;
-}
-.demo-script__actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 9px;
-  margin-top: 12px;
-}
-.demo-script__actions button {
-  padding: 7px 13px;
-  border: 1px solid var(--line-strong);
-  background: none;
-  color: inherit;
-  font: 11px var(--mono);
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  cursor: pointer;
-}
-.demo-script__steps {
-  margin: 14px 0 0;
-  padding: 0;
-  list-style: none;
-}
-.demo-step {
-  display: flex;
-  gap: 12px;
-  padding: 8px 0;
-  border-bottom: 1px solid var(--line);
-  font-size: 12px;
-}
-.demo-step time {
-  min-width: 42px;
-  font-family: var(--mono);
-  color: var(--muted);
-}
-.demo-step span {
-  flex: 1;
-}
-.demo-step__outcome {
-  font-family: var(--mono);
-  font-size: 10px;
-  font-style: normal;
-  color: var(--muted);
-  text-align: right;
-}
-.demo-step--passed .demo-step__outcome {
-  color: var(--green);
-}
-.demo-step--failed .demo-step__outcome {
-  color: var(--coral);
-}
-.demo-step--skipped .demo-step__outcome {
-  color: var(--amber);
-}
-
-/*
- * §4.2 asks for the presenter strip to be excluded from screen capture. CSS
- * cannot do that; the exclusion has to happen on the capturing side, by using
- * Region Capture to crop the shared stream to the room surface. The marker
- * attribute is the hook for that, and until it is wired the strip is visible
- * in a naive full-screen share — recorded here rather than implied away.
- */
-[data-exclude-from-capture="true"] {
-  -webkit-user-select: none;
-  user-select: none;
 }

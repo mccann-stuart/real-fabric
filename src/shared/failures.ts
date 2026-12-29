@@ -52,7 +52,7 @@ const REGISTRY: Record<FailureCode, FailureState> = {
     experience:
       "This browser does not expose the capability named in the pre-flight panel, so there is no way to publish audio.",
     behaviour: "No join and no fallback. The build contains no WebRTC or WebSocket audio path.",
-    recovery: "Open the demo on the pinned browser and version named in the README.",
+    recovery: "Open the room in a supported browser and version named in the README.",
     severity: "blocking",
     blocksPublication: true,
   },
@@ -113,9 +113,8 @@ const REGISTRY: Record<FailureCode, FailureState> = {
     experience:
       "The pinned MOQT draft has no deployed relay endpoint, so live audio cannot start. This is reported at startup, not at join.",
     behaviour:
-      "Room membership, routing, inspection and presenter simulation stay available. The draft is never downgraded to reach a relay that exists.",
-    recovery:
-      "Escalate per specification §2.1. Presenter simulation demonstrates the room without claiming transport.",
+      "Room membership, routing and inspection stay available. The draft is never downgraded to reach a relay that exists.",
+    recovery: "Configure a relay endpoint that serves the pinned draft. No other draft is tried.",
     severity: "blocking",
     blocksPublication: true,
   },
@@ -125,7 +124,7 @@ const REGISTRY: Record<FailureCode, FailureState> = {
     experience:
       "The configured draft-18 relay requires a provisioned credential, so live audio cannot start.",
     behaviour:
-      "No WebTransport session is attempted. Room membership, routing, inspection and presenter simulation remain available.",
+      "No WebTransport session is attempted. Room membership, routing and inspection remain available.",
     recovery: "Configure MOQ_RELAY_TOKEN with a current Cloudflare publish-and-subscribe token.",
     severity: "blocking",
     blocksPublication: true,
@@ -188,7 +187,7 @@ const REGISTRY: Record<FailureCode, FailureState> = {
     title: "AI pipeline unavailable",
     experience: "That AI shows Unavailable. Every other participant is unaffected.",
     behaviour: "The AI's publication closes. Human tracks and other AIs continue.",
-    recovery: "Use the presenter's scripted responses, which are labelled as scripted.",
+    recovery: "None required. The AI returns when its own pipeline recovers.",
     severity: "degraded",
     blocksPublication: false,
   },
@@ -206,7 +205,7 @@ const REGISTRY: Record<FailureCode, FailureState> = {
     title: "AI-to-AI turn cap reached",
     experience: "The turn counter is visible and the exchange stops at the cap.",
     behaviour:
-      "AI-to-AI subscription is off by default and hard-capped when a presenter enables it.",
+      "AI-to-AI subscription is off by default and hard-capped when the room owner enables it.",
     recovery: "Address an AI directly to resume, or disable AI-to-AI routing.",
     severity: "degraded",
     blocksPublication: false,

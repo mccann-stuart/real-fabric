@@ -2,15 +2,15 @@
 
 > People and AIs speaking over Media over QUIC.
 
-Real Fabric is a ten-minute conference-stage demonstration. Humans publish independent audio tracks while the audience can inspect relay fan-out, subscriptions, routing changes and failure states. Scripted AI participants are visibly simulated today; independent AI audio tracks are a Milestone 3 goal. The [product specification](design/PRODUCT_SPEC_v1-demo_1.md) defines the requirements, and [AGENTS.md](AGENTS.md) records repository rules and the current implementation boundary.
+Real Fabric carries a voice call over Media over QUIC. Each person publishes one independent audio track and subscribes to everyone else's, and a protocol inspector shows the relay fan-out, subscriptions, routing changes and failure states as they happen. Nothing is simulated: the demo mode, simulated participants and scripted AI responses were removed on 29 December 2026, so every participant and measurement on screen is real or reads **Not exposed**. Independent AI audio tracks remain a Milestone 3 goal. The [product specification](design/PRODUCT_SPEC_v1-demo_1.md) defines the requirements, and [AGENTS.md](AGENTS.md) records repository rules and the current implementation boundary.
 
 ## Current state
 
-The React/Vite client, SQLite Durable Object room service, control-plane WebSocket, presenter simulation, browser audio pipeline, inspector, telemetry and failure registry are implemented. The latest recorded suite has 493 automated tests across 31 files. The inspector exposes actual publication and accepted subscriptions, with unavailable measurements shown as **Not exposed** and partial figures as **Reported · no gate**.
+The React/Vite client, SQLite Durable Object room service, control-plane WebSocket, browser audio pipeline, inspector, telemetry and failure registry are implemented. The latest recorded suite has 519 automated tests across 33 files. The room service still models AI participants — creator-only lifecycle and floor controls, per-AI consent routing — as groundwork, but no client surface creates one and no AI audio pipeline exists. The inspector exposes actual publication and accepted subscriptions, with unavailable measurements shown as **Not exposed** and partial figures as **Reported · no gate**.
 
-Gate 1 transport acceptance passed on 10 September 2026 on draft 16: a browser-to-relay trace proved draft-16 MOQT negotiation, publication and subscription over WebTransport and HTTP/3/QUIC with 0.0% loss in the sampled frame exchange (evidence in `reports/gate1-transport-trace.json` and `reports/gate1-transport.netlog`). The build has since moved to MOQT draft 18 with `MOQT_TRANSPORT_VERIFIED=true` retained in `wrangler.jsonc` by explicit instruction; a fresh draft-18 browser-to-relay trace has not yet been recorded. This does not qualify draft 18 live transport, draft 20, Safari, acoustic latency or the full demo run. Presenter AI responses remain scripted and labelled; there is no live recognition, model, synthesis or AI-worker audio pipeline.
+Gate 1 transport acceptance passed on 10 September 2026 on draft 16: a browser-to-relay trace proved draft-16 MOQT negotiation, publication and subscription over WebTransport and HTTP/3/QUIC with 0.0% loss in the sampled frame exchange (evidence in `reports/gate1-transport-trace.json` and `reports/gate1-transport.netlog`). The build has since moved to MOQT draft 18 with `MOQT_TRANSPORT_VERIFIED=true` retained in `wrangler.jsonc` by explicit instruction; a draft-18 packet and frame trace has not yet been recorded. Draft-18 delivery was exercised live on 29 December 2026 (see [Live fan-out check](#live-fan-out-check)); that is functional evidence, and it does not qualify draft 20, Safari, acoustic latency or measured capacity. There is no live recognition, model, synthesis or AI-worker audio pipeline.
 
-The configured Cloudflare relay uses `moqtail@0.13.0` and MOQT draft 18 (`https://draft-18.cloudflare.mediaoverquic.com`). The adapter attempts only the configured draft; it does not fall back to another draft, WebRTC or WebSocket audio. A missing, malformed or expired relay credential produces a named failure before audio transport starts. The production relay token last observed on 9 September 2026 was expired. `/api/health` exposes only non-secret credential status. It permits 120 requests per client IP per rolling minute, independently of room creation and join limits; excess requests receive HTTP 429 with `Retry-After: 60`.
+The configured Cloudflare relay uses `moqtail@0.13.0` and MOQT draft 18 (`https://draft-18.cloudflare.mediaoverquic.com`). The adapter attempts only the configured draft; it does not fall back to another draft, WebRTC or WebSocket audio. A missing, malformed or expired relay credential produces a named failure before audio transport starts. On 29 December 2026 the production Worker reported a current relay credential and the relay accepted sessions made with it. `/api/health` exposes only non-secret credential status. It permits 120 requests per client IP per rolling minute, independently of room creation and join limits; excess requests receive HTTP 429 with `Retry-After: 60`.
 
 ### Known P1: shared relay credential
 
@@ -64,6 +64,31 @@ The iPhone classifier uses `Version/` or `CriOS/` to identify the top-level brow
 
 On iPhone, returning from an interruption requires an explicit **Resume audio** tap. It revalidates identity, rebuilds the audio graph and subscriptions, and avoids replaying retained objects. Uninterrupted background calling is not promised.
 
+### Hearing someone who starts audio later
+
+The draft-18 relay refuses a subscription to a participant who is not publishing yet (code 16, `no publisher`) and, as observed on 29 December 2026, does not announce when they start. A listener therefore asks again: after 500 ms, 1 s and 2 s, then every 2 s for as long as it wants the track. Someone who starts audio mid-call is heard by everyone already there within about two seconds, not from their first word. Until then their card reads **Waiting for track** with the reason. A relay announcement, where one arrives, triggers an immediate attempt.
+
+### Staying in real time
+
+Each remote track's playout delay is bounded. If the audio queued for one track falls more than 200 ms behind — after a network stall, for instance — the listener drops to the newest frame, counts every dropped frame and shows the **Audio falling behind** warning, where it would otherwise play everything late for the rest of the call. Delay left over from smaller hiccups is handed back during the speaker's pauses; the inspector's Objects tab reports this as **Silence trimmed to catch up**. This behaviour is covered by deterministic tests only and has not been tuned by ear.
+
+### Live fan-out check
+
+```sh
+pnpm trace:fanout --execute-production
+```
+
+Opens one headless Chrome tab per participant, each running the repository's `MoqTransportAdapter` against the relay, has all of them publish 20 ms objects at once and reports whether every participant received every other participant's track completely, in order and promptly. Options: `--clients` (2–20, default 6), `--seconds` (default 30), `--late-after` (default 20; the last participant starts late), `--origin`. It creates one short-lived room on the target Worker to obtain the relay credential, which is never printed or written to disk. The result is written to `reports/fanout-live.json` (git-ignored).
+
+Runs on 29 December 2026 against production and `draft-18.cloudflare.mediaoverquic.com`:
+
+| Participants | Duration | Edges carrying audio | Objects delivered | Missing, duplicated or out of order | Median latency | Slowest object |
+|---|---|---|---|---|---|---|
+| 6 | 30 s | 30 of 30 | 37,751 | 0 | 24 ms | 77 ms |
+| 20 | 20 s | 380 of 380 | 340,169 | 0 | 55 ms | 271 ms |
+
+Objects are synthetic and sized like 32 kbit/s Opus. The check covers relay fan-out, ordering, completeness and transport latency; it does not cover capture, Opus, the jitter buffer, the mixer or anything acoustic. Every tab ran on one machine, so the 20-participant timings — a median above the 40 ms network budget and delivery gaps over 100 ms on most edges — describe that machine as much as the relay and are not a capacity measurement.
+
 ### Measured capacity
 
 **Not yet measured.** The room has no configured participant cap. The degradation ladder is implemented and unit-tested, but the participant counts at which its steps engage on reference hardware and network are unknown. Its synthetic triggers are implementation rules, not capacity measurements. The [roadmap](design/ROADMAP.md) records the benchmark and acceptance work.
@@ -92,7 +117,7 @@ pnpm dev
 pnpm check
 ```
 
-`pnpm check` runs lint, typecheck, tests, build and Wrangler deploy dry run. `WORKERS_CI=1` invokes the guarded build hook for Cloudflare Workers Builds; local installation does not. Browser acceptance and production deployment are separate activities and require the evidence and authority in [AGENTS.md](AGENTS.md).
+`pnpm check` runs lint, typecheck, tests, build and Wrangler deploy dry run. `test/audio-fanout.test.ts` runs whole calls — the six-human, two-AI reference composition, a twenty-person mesh, late starters, leavers and bad network paths — through the real client receive and publish code against a modelled relay and clock. `WORKERS_CI=1` invokes the guarded build hook for Cloudflare Workers Builds; local installation does not. Browser acceptance and production deployment are separate activities and require the evidence and authority in [AGENTS.md](AGENTS.md).
 
 ## Documentation map and next work
 

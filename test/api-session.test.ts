@@ -1,10 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ApiClientError,
-  addAi,
-  cancelFloorRequest,
   clearSession,
-  configurePresenter,
   createRoom,
   fetchHealth,
   fetchRoom,
@@ -12,14 +9,8 @@ import {
   leaveRoom,
   loadSession,
   normaliseCode,
-  recordAiToAiTurn,
-  releaseFloor,
-  removeAi,
-  requestFloor,
   roomEventsUrl,
   type StoredSession,
-  setAiPipeline,
-  setAiToAi,
   signalLeaveOnUnload,
   storeSession,
   updateRouting,
@@ -445,172 +436,6 @@ describe("client API session management", () => {
         aiId: "ai-1",
         hearsMe: true,
         iHearIt: false,
-      });
-    });
-
-    it("addAi sends POST /api/rooms/:code/ai with basic options", async () => {
-      await addAi(dummySession, "Assistant", { simulated: true });
-      const [url, init] = (fetchMock.mock.calls[0] ?? []) as [
-        string,
-        RequestInit & { body: string },
-      ];
-      expect(url).toBe("/api/rooms/ROOMABC123/ai");
-      expect(init.method).toBe("POST");
-      expect(JSON.parse(init.body)).toEqual({
-        participantId: "p-100",
-        rejoinToken: "rt-200",
-        displayName: "Assistant",
-        simulated: true,
-      });
-    });
-
-    it("addAi sends POST /api/rooms/:code/ai with address and wakeName options", async () => {
-      await addAi(dummySession, "Assistant", {
-        address: "wss://ai.local",
-        wakeName: "Hey Bot",
-        simulated: false,
-      });
-      const [url, init] = (fetchMock.mock.calls[0] ?? []) as [
-        string,
-        RequestInit & { body: string },
-      ];
-      expect(url).toBe("/api/rooms/ROOMABC123/ai");
-      expect(init.method).toBe("POST");
-      expect(JSON.parse(init.body)).toEqual({
-        participantId: "p-100",
-        rejoinToken: "rt-200",
-        displayName: "Assistant",
-        address: "wss://ai.local",
-        wakeName: "Hey Bot",
-        simulated: false,
-      });
-    });
-
-    it("removeAi sends DELETE /api/rooms/:code/ai with credentials and aiId", async () => {
-      await removeAi(dummySession, "ai-42");
-      const [url, init] = (fetchMock.mock.calls[0] ?? []) as [
-        string,
-        RequestInit & { body: string },
-      ];
-      expect(url).toBe("/api/rooms/ROOMABC123/ai");
-      expect(init.method).toBe("DELETE");
-      expect(JSON.parse(init.body)).toEqual({
-        participantId: "p-100",
-        rejoinToken: "rt-200",
-        aiId: "ai-42",
-      });
-    });
-
-    it("setAiPipeline sends POST /api/rooms/:code/ai-pipeline with credentials and pipeline configuration", async () => {
-      const pipeline = "thinking" as const;
-      await setAiPipeline(dummySession, "ai-42", pipeline);
-      const [url, init] = (fetchMock.mock.calls[0] ?? []) as [
-        string,
-        RequestInit & { body: string },
-      ];
-      expect(url).toBe("/api/rooms/ROOMABC123/ai-pipeline");
-      expect(init.method).toBe("POST");
-      expect(JSON.parse(init.body)).toEqual({
-        participantId: "p-100",
-        rejoinToken: "rt-200",
-        aiId: "ai-42",
-        pipeline,
-      });
-    });
-
-    it("requestFloor sends POST /api/rooms/:code/floor with operation request", async () => {
-      await requestFloor(dummySession, "ai-42");
-      const [url, init] = (fetchMock.mock.calls[0] ?? []) as [
-        string,
-        RequestInit & { body: string },
-      ];
-      expect(url).toBe("/api/rooms/ROOMABC123/floor");
-      expect(init.method).toBe("POST");
-      expect(JSON.parse(init.body)).toEqual({
-        participantId: "p-100",
-        rejoinToken: "rt-200",
-        aiId: "ai-42",
-        operation: "request",
-      });
-    });
-
-    it("releaseFloor sends POST /api/rooms/:code/floor with operation release", async () => {
-      await releaseFloor(dummySession, "ai-42", "turn-123");
-      const [url, init] = (fetchMock.mock.calls[0] ?? []) as [
-        string,
-        RequestInit & { body: string },
-      ];
-      expect(url).toBe("/api/rooms/ROOMABC123/floor");
-      expect(init.method).toBe("POST");
-      expect(JSON.parse(init.body)).toEqual({
-        participantId: "p-100",
-        rejoinToken: "rt-200",
-        aiId: "ai-42",
-        turnId: "turn-123",
-        operation: "release",
-      });
-    });
-
-    it("cancelFloorRequest sends a separate cancellation operation", async () => {
-      await cancelFloorRequest(dummySession, "ai-42");
-      const [url, init] = (fetchMock.mock.calls[0] ?? []) as [
-        string,
-        RequestInit & { body: string },
-      ];
-      expect(url).toBe("/api/rooms/ROOMABC123/floor");
-      expect(JSON.parse(init.body)).toEqual({
-        participantId: "p-100",
-        rejoinToken: "rt-200",
-        aiId: "ai-42",
-        operation: "cancel",
-      });
-    });
-
-    it("setAiToAi sends POST /api/rooms/:code/ai-to-ai with specified operation", async () => {
-      await setAiToAi(dummySession, "enable");
-      const [url, init] = (fetchMock.mock.calls[0] ?? []) as [
-        string,
-        RequestInit & { body: string },
-      ];
-      expect(url).toBe("/api/rooms/ROOMABC123/ai-to-ai");
-      expect(init.method).toBe("POST");
-      expect(JSON.parse(init.body)).toEqual({
-        participantId: "p-100",
-        rejoinToken: "rt-200",
-        operation: "enable",
-      });
-    });
-
-    it("recordAiToAiTurn sends POST /api/rooms/:code/ai-to-ai with turn operation", async () => {
-      await recordAiToAiTurn(dummySession);
-      const [url, init] = (fetchMock.mock.calls[0] ?? []) as [
-        string,
-        RequestInit & { body: string },
-      ];
-      expect(url).toBe("/api/rooms/ROOMABC123/ai-to-ai");
-      expect(init.method).toBe("POST");
-      expect(JSON.parse(init.body)).toEqual({
-        participantId: "p-100",
-        rejoinToken: "rt-200",
-        operation: "turn",
-      });
-    });
-
-    it("configurePresenter sends POST /api/rooms/:code/presenter with presenter config", async () => {
-      const config = { simulatedHumans: 3, simulatedAis: 2, scriptedResponses: true };
-      await configurePresenter(dummySession, config);
-      const [url, init] = (fetchMock.mock.calls[0] ?? []) as [
-        string,
-        RequestInit & { body: string },
-      ];
-      expect(url).toBe("/api/rooms/ROOMABC123/presenter");
-      expect(init.method).toBe("POST");
-      expect(JSON.parse(init.body)).toEqual({
-        participantId: "p-100",
-        rejoinToken: "rt-200",
-        simulatedHumans: 3,
-        simulatedAis: 2,
-        scriptedResponses: true,
       });
     });
 

@@ -1,6 +1,5 @@
 import { useState } from "react";
-import { MAX_SIMULATED_PARTICIPANTS } from "../../shared/contracts";
-import { configurePresenter, createRoom, joinRoom, normaliseCode, storeSession } from "../api";
+import { createRoom, joinRoom, normaliseCode, storeSession } from "../api";
 import { generateRandomDisplayName } from "../displayName";
 import { stageRoomEntry } from "../room/roomEntry";
 import { rememberRelayCredential } from "../session/RoomSession";
@@ -15,20 +14,10 @@ export function useEntryForm({ navigate, initialCode = "", stopMicrophone }: Use
   const [displayName, setDisplayName] = useState("");
   const [roomCode, setRoomCode] = useState(normaliseCode(initialCode));
   const [busy, setBusy] = useState(false);
-  const [pendingMode, setPendingMode] = useState<"create" | "join" | "presenter" | null>(null);
+  const [pendingMode, setPendingMode] = useState<"create" | "join" | null>(null);
   const [error, setError] = useState("");
-  const [simulatedHumans, setSimulatedHumans] = useState(5);
-  const [simulatedAis, setSimulatedAis] = useState(2);
 
-  const updateSimulatedHumans = (value: number) => {
-    setSimulatedHumans(clamp(value));
-  };
-
-  const updateSimulatedAis = (value: number) => {
-    setSimulatedAis(clamp(value));
-  };
-
-  const enterRoom = async (mode: "create" | "join" | "presenter") => {
+  const enterRoom = async (mode: "create" | "join") => {
     let enteredName = displayName.trim();
     if (!enteredName) {
       enteredName = generateRandomDisplayName();
@@ -54,18 +43,7 @@ export function useEntryForm({ navigate, initialCode = "", stopMicrophone }: Use
       // placed in a URL that could be shared.
       rememberRelayCredential(result.participant.id, result.relayCredential);
 
-      let room = result.room;
-      if (mode === "presenter") {
-        sessionStorage.setItem(`real-fabric:presenter:${result.room.code}`, "true");
-        room = await configurePresenter(session, {
-          simulatedHumans,
-          simulatedAis,
-          // FR4: no live pipeline exists, so scripted responses are the only
-          // honest option, and they are labelled as scripted everywhere.
-          scriptedResponses: true,
-        });
-      }
-      stageRoomEntry(session, room);
+      stageRoomEntry(session, result.room);
       stopMicrophone();
       navigate(`/room/${result.room.code}`);
     } catch (reason) {
@@ -87,15 +65,6 @@ export function useEntryForm({ navigate, initialCode = "", stopMicrophone }: Use
     busy,
     pendingMode,
     error,
-    simulatedHumans,
-    setSimulatedHumans: updateSimulatedHumans,
-    simulatedAis,
-    setSimulatedAis: updateSimulatedAis,
     enterRoom,
   };
-}
-
-function clamp(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.min(MAX_SIMULATED_PARTICIPANTS, Math.max(0, Math.trunc(value)));
 }
