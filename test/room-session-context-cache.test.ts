@@ -48,6 +48,7 @@ function room(participants: Participant[], rows: RoutingPreference[]): RoomSnaps
       endpoint: "https://relay.test",
       endpointName: "test relay",
       traceVerified: true,
+      traceDraft: "16",
       failure: null,
       reason: "",
       discovery: "subscribe_namespace",

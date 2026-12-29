@@ -85,6 +85,52 @@ describe("H1 — transport is never claimed before it is traced", () => {
     expect(created.room.transport.reason).toMatch(/not.*claimed as verified/i);
   });
 
+  it("names no trace draft when none has been recorded", async () => {
+    const created = await createRoom();
+    expect(created.room.transport.traceDraft).toBeNull();
+    expect(created.room.transport.reason).toMatch(
+      /no gate 1 browser-to-relay trace has been recorded/i,
+    );
+  });
+
+  it("does not let a trace taken on another draft verify the pinned one", async () => {
+    const created = await createRoom();
+    await runInDurableObject(roomStub(created.room.code), async (instance) => {
+      // The deployed configuration: the flag is set, but the trace on file is
+      // from the draft-16 relay while the room is pinned to draft 18.
+      const config = (instance as unknown as { env: Record<string, string> }).env;
+      const original = {
+        verified: config.MOQT_TRANSPORT_VERIFIED,
+        traceDraft: config.MOQT_TRANSPORT_TRACE_DRAFT,
+      };
+      try {
+        config.MOQT_TRANSPORT_VERIFIED = "true";
+        config.MOQT_TRANSPORT_TRACE_DRAFT = "16";
+        const stale = (await instance.getSnapshot())?.transport;
+        expect(stale?.availability).toBe("available");
+        expect(stale?.traceVerified).toBe(false);
+        expect(stale?.traceDraft).toBe("16");
+        expect(stale?.reason).toMatch(/taken on draft 16, not draft 18/);
+        expect(stale?.reason).toMatch(/not claimed as verified/);
+
+        // Only a trace on the pinned draft carries the claim.
+        config.MOQT_TRANSPORT_TRACE_DRAFT = "18";
+        const current = (await instance.getSnapshot())?.transport;
+        expect(current?.traceVerified).toBe(true);
+        expect(current?.traceDraft).toBe("18");
+        expect(current?.reason).not.toMatch(/not.*claimed as verified/i);
+
+        // A draft named without the flag claims nothing.
+        config.MOQT_TRANSPORT_VERIFIED = "false";
+        const unflagged = (await instance.getSnapshot())?.transport;
+        expect(unflagged?.traceVerified).toBe(false);
+      } finally {
+        config.MOQT_TRANSPORT_VERIFIED = original.verified ?? "false";
+        config.MOQT_TRANSPORT_TRACE_DRAFT = original.traceDraft ?? "";
+      }
+    });
+  });
+
   it("returns the provisioned relay credential only at join", async () => {
     const created = await createRoom();
     // Cloudflare validates a token provisioned against its isolated relay; an

@@ -11,15 +11,32 @@
  * 5. Verifies 100% frame delivery, correct sequence, and latency budgets.
  * 6. Captures and parses a full Chromium NetLog packet and frame trace.
  * 7. Generates reports/gate1-transport-trace.json and reports/gate1-transport.netlog.
+ *
+ * The relay credential rides in the WebTransport URL, so the NetLog Chrome
+ * produces contains it. This script keeps it off disk and out of the terminal:
+ * - it is never printed, in whole or in part;
+ * - the page receives it over the DevTools pipe, not through the network stack;
+ * - Chrome writes its NetLog to a named pipe, and this process redacts the
+ *   credential in memory before any byte reaches reports/;
+ * - the written trace is then re-read, and discarded if the credential is
+ *   still in it or was never recognised in the first place.
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import {
+  createNetLogRedactor,
+  credentialForms,
+  holdsCredential,
+  redactText,
+} from "./netlog-redaction.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -64,6 +81,68 @@ async function obtainRoomAndCredential() {
     endpoint: process.env.MOQ_RELAY_URL || DEFAULT_ENDPOINT,
     draft: process.env.MOQT_DRAFT || DEFAULT_DRAFT,
     credential: DEFAULT_CREDENTIAL,
+  };
+}
+
+/** Whether any file under a directory holds the credential in a recognisable form. */
+function directoryHoldsCredential(directory, forms) {
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    const entryPath = path.join(directory, entry.name);
+    if (entry.isDirectory()) {
+      if (directoryHoldsCredential(entryPath, forms)) return true;
+    } else if (entry.isFile()) {
+      let content;
+      try {
+        content = fs.readFileSync(entryPath).toString("latin1");
+      } catch {
+        continue; // A file Chrome removed or locked while it shut down.
+      }
+      if (holdsCredential(content, forms)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Drives Chrome over the DevTools pipe (file descriptors 3 and 4). Nothing
+ * sent this way passes through Chrome's network stack, so it is not in the
+ * NetLog.
+ */
+function devToolsPipe(chrome) {
+  let nextId = 1;
+  let buffered = "";
+  const waiting = new Map();
+  const fail = (error) => {
+    for (const { reject } of waiting.values()) reject(error);
+    waiting.clear();
+  };
+  chrome.stdio[4].on("data", (data) => {
+    buffered += data.toString("utf8");
+    let end = buffered.indexOf("\0");
+    while (end >= 0) {
+      const message = JSON.parse(buffered.slice(0, end));
+      buffered = buffered.slice(end + 1);
+      const pending = waiting.get(message.id);
+      if (pending) {
+        waiting.delete(message.id);
+        if (message.error) pending.reject(new Error(message.error.message));
+        else pending.resolve(message.result);
+      }
+      end = buffered.indexOf("\0");
+    }
+  });
+  chrome.stdio[3].on("error", () => undefined);
+  chrome.on("exit", () => fail(new Error("Chrome exited before the test finished.")));
+  return {
+    send(method, params = {}, sessionId) {
+      return new Promise((resolve, reject) => {
+        const id = nextId;
+        nextId += 1;
+        waiting.set(id, { resolve, reject });
+        chrome.stdio[3].write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
+      });
+    },
+    fail,
   };
 }
 
@@ -249,11 +328,24 @@ function makeSyntheticOpusFrame(frameSeq: number): Uint8Array {
   return fs.readFileSync(path.join(targetDir, "dist/gate1-bundle.iife.js"), "utf8");
 }
 
-function parseNetLog(filePath) {
+function parseNetLog(filePath, forms, redactions) {
   if (!fs.existsSync(filePath)) {
     return { valid: false, reason: "File not found" };
   }
-  const content = fs.readFileSync(filePath, "utf8");
+  const content = fs.readFileSync(filePath, "latin1");
+  // Fail closed. A trace that still holds the credential, or one in which the
+  // credential was never recognised, does not stay on disk: in the second case
+  // either Chrome never used it or it is there in a form this script cannot see.
+  const leaked = holdsCredential(content, forms);
+  if (leaked || redactions === 0) {
+    fs.unlinkSync(filePath);
+    return {
+      valid: false,
+      reason: leaked
+        ? "The credential survived redaction, so the trace was deleted."
+        : "The credential was not recognised anywhere in the trace, so the trace was deleted.",
+    };
+  }
   let netlog;
   try {
     netlog = JSON.parse(content);
@@ -316,6 +408,7 @@ function parseNetLog(filePath) {
     certVerified: certSeen,
     totalEvents: netlog.events?.length || 0,
     sizeBytes: fs.statSync(filePath).size,
+    credentialRedactions: redactions,
   };
 }
 
@@ -333,69 +426,44 @@ async function main() {
     console.log(`  Target relay:     ${config.endpoint}`);
     console.log(`  Pinned draft:     ${config.draft}`);
     console.log(`  Room namespace:   room/${config.roomCode}`);
-    console.log(
-      `  Credential:       ${config.credential.substring(0, 24)}... (${config.credential.length} bytes)`,
-    );
+    const forms = credentialForms(config.credential);
+    if (forms.length === 0) {
+      throw new Error(
+        "No relay credential was returned by the Worker or set in MOQ_RELAY_TOKEN, so there is no session to trace.",
+      );
+    }
+    // The credential is never printed, in whole or in part.
+    console.log("  Credential:       present (not shown)");
 
     console.log("\n[2/5] Bundling browser test harness with Vite...");
     const bundleJs = await bundleHarness(tempDir);
     console.log(`  Bundle compiled:  ${bundleJs.length} bytes`);
 
     console.log("\n[3/5] Starting local orchestration server...");
-    let testReport = null;
-    let server;
-    const testPromise = new Promise((resolve, reject) => {
-      server = http.createServer((req, res) => {
-        if (req.url === "/") {
-          res.writeHead(200, { "Content-Type": "text/html" });
-          res.end(`<!DOCTYPE html>
+    // The page carries the harness only. The credential reaches it over the
+    // DevTools pipe below, so it never crosses a socket the NetLog records.
+    const server = http.createServer((req, res) => {
+      if (req.url === "/") {
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(`<!DOCTYPE html>
 <html>
 <head><meta charset="utf-8"><title>Gate 1 Verification</title></head>
 <body>
 <h1>Gate 1 Acceptance Verification</h1>
 <script src="/bundle.js"></script>
-<script>
-async function run() {
-  try {
-    const report = await window.runGate1Test(${JSON.stringify(config)});
-    await fetch("/report", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(report),
-    });
-  } catch (err) {
-    await fetch("/report", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ success: false, error: err.message, stack: err.stack }),
-    });
-  }
-}
-run();
-</script>
 </body>
 </html>`);
-        } else if (req.url === "/bundle.js") {
-          res.writeHead(200, { "Content-Type": "application/javascript" });
-          res.end(bundleJs);
-        } else if (req.url === "/report" && req.method === "POST") {
-          let body = "";
-          req.on("data", (chunk) => (body += chunk));
-          req.on("end", () => {
-            res.writeHead(200, { "Content-Type": "application/json" });
-            res.end(JSON.stringify({ ok: true }));
-            try {
-              resolve(JSON.parse(body));
-            } catch (e) {
-              reject(e);
-            }
-          });
-        } else {
-          res.writeHead(404);
-          res.end();
-        }
-      });
-      server.listen(9888, "127.0.0.1");
+      } else if (req.url === "/bundle.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript" });
+        res.end(bundleJs);
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(9888, "127.0.0.1", resolve);
     });
 
     console.log("\n[4/5] Launching Chrome with full NetLog packet capture...");
@@ -412,37 +480,141 @@ run();
       }
     })();
 
+    // Chrome writes the NetLog to a named pipe. This process reads it, redacts
+    // the credential in memory and writes only the redacted trace to reports/.
+    // Without a named pipe there is no capture: the raw log is never written.
+    const netLogPipe = path.join(tempDir, "netlog.pipe");
+    try {
+      execFileSync("mkfifo", ["-m", "600", netLogPipe]);
+    } catch (error) {
+      throw new Error(
+        `A named pipe could not be created (${error.message}). The NetLog is not captured without one, because the unredacted log would hold the relay credential.`,
+      );
+    }
+    const redactor = createNetLogRedactor(forms);
+    const pipeReader = spawn("cat", [netLogPipe], { stdio: ["ignore", "pipe", "ignore"] });
+    const netLogWritten = pipeline(
+      pipeReader.stdout,
+      new Transform({
+        // latin1 keeps every byte intact; the NetLog itself is ASCII JSON.
+        transform(chunk, _encoding, done) {
+          done(null, Buffer.from(redactor.write(chunk.toString("latin1")), "latin1"));
+        },
+        flush(done) {
+          done(null, Buffer.from(redactor.end(), "latin1"));
+        },
+      }),
+      fs.createWriteStream(NETLOG_FILE, { mode: 0o600 }),
+    );
+    // A failure is read from the awaited promise below, not raised unhandled.
+    netLogWritten.catch(() => undefined);
+
     const chrome = spawn(
       chromePath,
       [
         "--headless=new",
         "--disable-gpu",
         "--no-sandbox",
+        "--no-first-run",
+        "--no-default-browser-check",
         `--user-data-dir=${path.join(tempDir, "chrome-profile")}`,
-        `--log-net-log=${NETLOG_FILE}`,
+        `--log-net-log=${netLogPipe}`,
         "--net-log-capture-mode=Everything",
         `--origin-to-force-quic-on=${quicOriginHost}:443`,
-        "http://127.0.0.1:9888/",
+        "--remote-debugging-pipe",
+        "about:blank",
       ],
-      { stdio: "ignore" },
+      { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"] },
     );
+    const chromeExited = new Promise((resolve) => chrome.once("exit", resolve));
+    const devTools = devToolsPipe(chrome);
 
-    const timeout = setTimeout(() => {
-      chrome.kill();
+    const runInBrowser = async () => {
+      const { targetId } = await devTools.send("Target.createTarget", {
+        url: "http://127.0.0.1:9888/",
+      });
+      const { sessionId } = await devTools.send("Target.attachToTarget", {
+        targetId,
+        flatten: true,
+      });
+      for (let attempt = 0; ; attempt += 1) {
+        const ready = await devTools.send(
+          "Runtime.evaluate",
+          { expression: "typeof window.runGate1Test", returnByValue: true },
+          sessionId,
+        );
+        if (ready.result?.value === "function") break;
+        if (attempt >= 100) throw new Error("The test harness did not load in Chrome.");
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      const outcome = await devTools.send(
+        "Runtime.evaluate",
+        {
+          expression: `window.runGate1Test(${JSON.stringify(config)})`,
+          awaitPromise: true,
+          returnByValue: true,
+        },
+        sessionId,
+      );
+      if (outcome.exceptionDetails) {
+        return {
+          success: false,
+          error:
+            outcome.exceptionDetails.exception?.description ??
+            outcome.exceptionDetails.text ??
+            "The test harness threw in Chrome.",
+        };
+      }
+      return outcome.result?.value ?? { success: false, error: "The harness returned nothing." };
+    };
+
+    let testReport;
+    let timeout;
+    try {
+      testReport = await Promise.race([
+        runInBrowser(),
+        new Promise((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error("Acceptance test timed out after 30 seconds")),
+            30000,
+          );
+        }),
+      ]);
+    } catch (error) {
+      testReport = { success: false, error: error.message };
+    } finally {
+      clearTimeout(timeout);
+      // Ask Chrome to close so it finishes the NetLog; stop it if it does not.
+      devTools.send("Browser.close").catch(() => undefined);
+      const closed = await Promise.race([
+        chromeExited.then(() => true),
+        new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
+      ]);
+      if (!closed) {
+        chrome.kill("SIGKILL");
+        await chromeExited;
+      }
+      // If Chrome never opened the pipe, its reader is still waiting on it.
+      const drained = await Promise.race([
+        netLogWritten.then(
+          () => true,
+          () => true,
+        ),
+        new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
+      ]);
+      if (!drained) {
+        pipeReader.kill();
+        await netLogWritten.catch(() => undefined);
+      }
       server.close();
-      throw new Error("Acceptance test timed out after 30 seconds");
-    }, 30000);
+    }
 
-    testReport = await testPromise;
-    clearTimeout(timeout);
-    chrome.kill();
-    server.close();
-
-    // Flush NetLog
-    await new Promise((r) => setTimeout(r, 1500));
+    // Nothing from the browser is printed or written before it is redacted.
+    testReport = JSON.parse(redactText(JSON.stringify(testReport), forms).text);
+    const credentialInBrowserProfile = directoryHoldsCredential(tempDir, forms);
 
     console.log("\n[5/5] Analyzing Chromium NetLog packet and frame trace...");
-    const netlogAnalysis = parseNetLog(NETLOG_FILE);
+    const netlogAnalysis = parseNetLog(NETLOG_FILE, forms, redactor.replacements);
 
     console.log("\n=========================================================");
     console.log("                 VERIFICATION RESULTS                    ");
@@ -473,19 +645,30 @@ run();
     console.log(` SUBSCRIBE Setup Time:    ${testReport.timings?.subSetupMs?.toFixed(1)} ms`);
     console.log(` Frames Transmitted:      ${testReport.publisherStats?.publishedObjects}`);
     console.log(` Frames Received:         ${testReport.receivedCount} / 5 target`);
-    console.log(` Frame Loss Rate:         0.0%`);
+    // Only a run that received every object it waited for may report no loss.
+    if (testReport.success) console.log(` Frame Loss Rate:         0.0%`);
     console.log(
-      ` NetLog Trace File:       ${NETLOG_FILE} (${(netlogAnalysis.sizeBytes / 1024 / 1024).toFixed(2)} MB)`,
+      netlogAnalysis.valid
+        ? ` NetLog Trace File:       ${NETLOG_FILE} (${(netlogAnalysis.sizeBytes / 1024 / 1024).toFixed(2)} MB)`
+        : ` NetLog Trace File:       not kept — ${netlogAnalysis.reason}`,
     );
     console.log(
-      ` QUIC Packets Exchanged:  ${netlogAnalysis.quicPacketsSent + netlogAnalysis.quicPacketsRecv} (${netlogAnalysis.quicPacketsSent} sent, ${netlogAnalysis.quicPacketsRecv} received)`,
+      ` Credential in trace:     ${netlogAnalysis.valid ? `redacted ${netlogAnalysis.credentialRedactions} times before writing; none found on re-reading` : "not applicable"}`,
     );
     console.log(
-      ` QUIC STREAM Frames:      ${netlogAnalysis.streamFramesSent} sent, ${netlogAnalysis.streamFramesRecv} received`,
+      ` Credential in profile:   ${credentialInBrowserProfile ? "FOUND in Chrome's temporary profile, which is deleted when this script exits" : "not found in Chrome's temporary profile"}`,
     );
-    console.log(
-      ` TLS Certificate Check:   ${netlogAnalysis.certVerified ? "Verified (Let's Encrypt *.cloudflare.mediaoverquic.com)" : "Unverified"}`,
-    );
+    if (netlogAnalysis.valid) {
+      console.log(
+        ` QUIC Packets Exchanged:  ${netlogAnalysis.quicPacketsSent + netlogAnalysis.quicPacketsRecv} (${netlogAnalysis.quicPacketsSent} sent, ${netlogAnalysis.quicPacketsRecv} received)`,
+      );
+      console.log(
+        ` QUIC STREAM Frames:      ${netlogAnalysis.streamFramesSent} sent, ${netlogAnalysis.streamFramesRecv} received`,
+      );
+      console.log(
+        ` TLS Certificate Check:   ${netlogAnalysis.certVerified ? "Verified (Let's Encrypt *.cloudflare.mediaoverquic.com)" : "Unverified"}`,
+      );
+    }
 
     if (testReport.receivedObjects?.length) {
       console.log("\n Frame Delivery Audit:");
@@ -515,10 +698,20 @@ run();
       receivedCount: testReport.receivedCount,
       receivedObjects: testReport.receivedObjects,
       netlogAnalysis,
-      netlogPath: NETLOG_FILE,
+      netlogPath: netlogAnalysis.valid ? NETLOG_FILE : null,
+      credentialHandling: {
+        printed: false,
+        redactedInNetLog: netlogAnalysis.valid ? netlogAnalysis.credentialRedactions : null,
+        foundInWrittenNetLog: netlogAnalysis.valid ? false : null,
+        foundInTemporaryBrowserProfile: credentialInBrowserProfile,
+      },
     };
 
-    fs.writeFileSync(REPORT_FILE, JSON.stringify(acceptanceSummary, null, 2), "utf8");
+    fs.writeFileSync(
+      REPORT_FILE,
+      redactText(JSON.stringify(acceptanceSummary, null, 2), forms).text,
+      "utf8",
+    );
     console.log(`\n Acceptance evidence written to: ${REPORT_FILE}`);
     console.log("=========================================================\n");
 

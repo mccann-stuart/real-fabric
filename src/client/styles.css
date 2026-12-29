@@ -936,13 +936,19 @@ input::placeholder {
   }
   .room-topbar {
     grid-template-columns: 1fr auto;
-    padding: 0 20px;
+    row-gap: 6px;
+    padding: 12px 20px;
   }
   .room-topbar > span:nth-child(2) {
     border-left: 1px solid var(--line);
     padding-left: 18px;
   }
-  .room-topbar .headphones,
+  /* H4: headphones are required of everyone in the room, including the iPhone
+     candidates that can publish, so the notice keeps its own row here. */
+  .room-topbar .headphones {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
   .room-topbar .button {
     display: none;
   }

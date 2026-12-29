@@ -22,6 +22,7 @@ import {
   RoomSession,
   rememberRelayCredential,
   type SessionPhase,
+  SUBSCRIPTION_BACKSTOP_RETRY_MS,
   SUBSCRIPTION_STEADY_RETRY_MS,
   subscriptionRetryDelay,
 } from "../src/client/session/RoomSession";
@@ -415,6 +416,7 @@ describe("M1 — bounded session recovery", () => {
             concealedFrames: Measurement<number>;
             comfortNoiseFrames: Measurement<number>;
             trimmedSilenceFrames: Measurement<number>;
+            catchUpMs: Measurement<number>;
             depthMs: Measurement<number>;
             targetMs: Measurement<number>;
             skewPpm: Measurement<number>;
@@ -474,6 +476,7 @@ describe("M1 — bounded session recovery", () => {
             concealedFrames: measured(3),
             comfortNoiseFrames: measured(1),
             trimmedSilenceFrames: measured(6),
+            catchUpMs: measured(40),
             depthMs: measured(80),
             targetMs: measured(90),
             skewPpm: measured(-400),
@@ -556,6 +559,7 @@ describe("M1 — bounded session recovery", () => {
         concealedFrames: measured(4),
         comfortNoiseFrames: measured(3),
         trimmedSilenceFrames: measured(2),
+        catchUpMs: measured(25.4),
         depthMs: measured(30),
         targetMs: measured(100),
         receiverHoldMs: measured(80),
@@ -577,6 +581,8 @@ describe("M1 — bounded session recovery", () => {
       ),
     );
     expect(combined.trimmedSilenceFrames).toEqual(measured(8));
+    // Summed across tracks and rounded to whole milliseconds.
+    expect(combined.catchUpMs).toEqual(measured(65));
     expect(combined.lateDropRate).toEqual(measured(5 / 150));
     expect(combined.aggregateBufferMs).toEqual(measured(110));
     expect(combined.worstBufferMs).toEqual(measured(80));
@@ -757,6 +763,7 @@ describe("M1 — bounded session recovery", () => {
             concealedFrames: unobservable,
             comfortNoiseFrames: unobservable,
             trimmedSilenceFrames: unobservable,
+            catchUpMs: unobservable,
             depthMs: unobservable,
             targetMs: unobservable,
             skewPpm: unobservable,
@@ -775,6 +782,7 @@ describe("M1 — bounded session recovery", () => {
     expect(metrics.concealedFrames.exposed).toBe(false);
     expect(metrics.comfortNoiseFrames.exposed).toBe(false);
     expect(metrics.trimmedSilenceFrames.exposed).toBe(false);
+    expect(metrics.catchUpMs.exposed).toBe(false);
   });
 
   it("waits for an explicit audio action before microphone or transport", async () => {
@@ -1786,6 +1794,20 @@ describe("M1 — bounded session recovery", () => {
       expect(subscriptionRetryDelay(attempt)).toBe(SUBSCRIPTION_STEADY_RETRY_MS);
     }
     expect(SUBSCRIPTION_STEADY_RETRY_MS).toBe(2_000);
+  });
+
+  it("backs the check off to a backstop while the room service can announce a start", () => {
+    // The quick attempts are the same either way.
+    expect(
+      Array.from({ length: 3 }, (_, index) => subscriptionRetryDelay(index + 1, true)),
+    ).toEqual([500, 1_000, 2_000]);
+    // Then each wait doubles, and stops growing at the backstop.
+    expect([4, 5, 6, 7, 8, 50].map((attempt) => subscriptionRetryDelay(attempt, true))).toEqual([
+      4_000, 8_000, 16_000, 30_000, 30_000, 30_000,
+    ]);
+    expect(SUBSCRIPTION_BACKSTOP_RETRY_MS).toBe(30_000);
+    // It still never stops: an announcement can be lost.
+    expect(Number.isFinite(subscriptionRetryDelay(5_000, true))).toBe(true);
   });
 
   it("coalesces a frame-rate burst of the same transport failure", () => {

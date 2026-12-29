@@ -2,6 +2,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import { NOMINAL_BUFFER_MS } from "../src/client/audio/AdaptiveJitterBuffer";
 import { AUDIO_FRAME_DURATION_MS } from "../src/client/audio/frame";
 import {
+  CATCH_UP_TARGET_MS,
+  MAXIMUM_CATCH_UP_RATIO,
+  MAXIMUM_PLAYOUT_BACKLOG_MS,
+} from "../src/client/audio/TrackPlayer";
+import {
+  SUBSCRIPTION_BACKSTOP_RETRY_MS,
   SUBSCRIPTION_RETRY_DELAYS_MS,
   SUBSCRIPTION_STEADY_RETRY_MS,
 } from "../src/client/session/RoomSession";
@@ -20,9 +26,10 @@ import { FanOutCall, type NetworkModel, percentile, ROOM_CODE, seeded } from "./
  *
  * The relay here answers as the live draft-18 relay was observed to on
  * 29 December 2026: it refuses a subscription to a participant who is not
- * publishing yet, and it does not announce when they start. So a listener
- * finds a speaker by asking again, and how soon it asks bounds how much of
- * their first words it misses.
+ * publishing yet, and it does not announce when they start. The room service
+ * announces a start over the control channel instead; where a test leaves
+ * that channel down, a listener finds a speaker only by asking again, and how
+ * soon it asks bounds how much of their first words it misses.
  *
  * These are deterministic tests of the client's routing and timing logic. They
  * are not a browser-to-relay trace, a capacity benchmark or an acoustic
@@ -70,6 +77,11 @@ function sameRegion(seed: number): NetworkModel {
 const STARTED_TOGETHER_FRAMES = (SUBSCRIPTION_RETRY_DELAYS_MS[0] ?? 0) / FRAME_MS + 1;
 /** The most of a late starter's audio a listener can miss before its next check. */
 const LATE_PICKUP_FRAMES = SUBSCRIPTION_STEADY_RETRY_MS / FRAME_MS + 1;
+/** How long the modelled room service takes to tell a listener about a publication. */
+const ANNOUNCEMENT_DELAY_MS = 40;
+/** The most a listener misses when it is told: the announcement's own delay. */
+const ANNOUNCED_PICKUP_FRAMES = ANNOUNCEMENT_DELAY_MS / FRAME_MS + 1;
+const WITH_ROOM_SERVICE = { controlChannel: true, announcementDelayMs: ANNOUNCEMENT_DELAY_MS };
 
 function range(first: number, count: number): number[] {
   return Array.from({ length: Math.max(0, count) }, (_, index) => first + index);
@@ -270,10 +282,11 @@ describe("audio fan-out: every participant is heard by every listener", () => {
     expect(call.relay.edgeCount()).toBe(5 * 4);
   });
 
-  it("hears someone who starts audio long after everyone else, with no announcement", async () => {
+  it("hears someone who starts audio long after everyone else, with the control channel down", async () => {
     // The live relay refuses a subscription to anyone not yet publishing and
-    // says nothing when they start. A client that stopped asking would leave
-    // this person inaudible to everyone who started before them.
+    // says nothing when they start, and here the room service cannot say so
+    // either. A client that stopped asking would leave this person inaudible
+    // to everyone who started before them.
     const early = ["a", "b", "c"];
     call = new FanOutCall(sameRegion(10));
     for (const id of [...early, "quiet"]) call.addHuman(id);
@@ -288,8 +301,7 @@ describe("audio fan-out: every participant is heard by every listener", () => {
       // The card says why, in plain words, and stays put between checks.
       expect(call.subscriptionState(listener, "quiet")).toMatchObject({
         status: "waiting",
-        detail:
-          "Not publishing audio yet. Their track is checked every few seconds and starts on its own.",
+        detail: "Not publishing audio yet. Their track starts on its own when they start audio.",
       });
       // The quick attempts are on the record; the steady checks are not, or a
       // silent participant would fill the inspector with the same line.
@@ -337,6 +349,150 @@ describe("audio fan-out: every participant is heard by every listener", () => {
     await call.run(3 * SUBSCRIPTION_STEADY_RETRY_MS);
     expect(call.relay.refusals).toBe(refusedAtPickup);
   }, 60_000);
+
+  it("hears a late starter as soon as the room service announces their publication", async () => {
+    // The relay tells nobody that a track has started. The publisher's own
+    // client tells the room service once the relay has accepted its PUBLISH,
+    // and the room service tells everyone else over the control channel.
+    const early = ["a", "b", "c"];
+    call = new FanOutCall(sameRegion(12), {}, WITH_ROOM_SERVICE);
+    for (const id of [...early, "quiet"]) call.addHuman(id);
+    await call.sync();
+    await everyoneSpeaks(call, early);
+    await call.run(200);
+    const refusedAtStart = call.relay.refusals;
+    await call.run(25_000);
+
+    // While quiet says nothing, each listener's check backs off instead of
+    // repeating every two seconds: after the first refusal it asks again 0.5,
+    // 1.5, 3.5, 7.5 and 15.5 s in, and next at 31.5 s.
+    const refusedWhileQuiet = call.relay.refusals - refusedAtStart;
+    expect(refusedWhileQuiet).toBe(early.length * 5);
+    const steadyChecks = Math.floor(25_000 / SUBSCRIPTION_STEADY_RETRY_MS);
+    expect(refusedWhileQuiet).toBeLessThan((early.length * steadyChecks) / 2);
+    for (const listener of early) {
+      expect(call.heard(listener, "quiet")).toEqual([]);
+      expect(call.subscriptionState(listener, "quiet")).toMatchObject({
+        status: "waiting",
+        detail: "Not publishing audio yet. Their track starts on its own when they start audio.",
+      });
+    }
+
+    const spokeAt = Date.now();
+    call.startSpeaking("quiet");
+    await call.run(3_000);
+    await call.drainOut();
+
+    for (const listener of early) {
+      // Told within the announcement's delay, so two or three frames are
+      // missed, not a hundred; then every frame, once, in order.
+      expectUnbroken(call, listener, "quiet");
+      expect(call.firstSubscribedFrame(listener, "quiet")).toBeLessThanOrEqual(
+        ANNOUNCED_PICKUP_FRAMES,
+      );
+      expect(call.subscriptionsAccepted(listener, "quiet")).toBe(1);
+      const first = call.heard(listener, "quiet")[0];
+      expect((first?.at ?? Number.NaN) - spokeAt, `${listener} <- quiet`).toBeLessThanOrEqual(
+        ANNOUNCEMENT_DELAY_MS + REAL_TIME_MS,
+      );
+      expect(Math.max(...call.latencies(listener, "quiet"))).toBeLessThanOrEqual(REAL_TIME_MS);
+      // FR7: the log says which mechanism found the track.
+      expect(call.events(listener, "quiet").map((event) => event.detail)).toContain(
+        "audio/quiet announced over the room control channel",
+      );
+      expectUnbroken(call, "quiet", listener);
+    }
+    // Nobody already talking was disturbed, and nothing is asked for twice.
+    for (const [listener, speaker] of edges(early, early)) {
+      expectUnbroken(call, listener, speaker);
+      expect(call.subscriptionsAccepted(listener, speaker)).toBe(1);
+    }
+    expect(call.relay.edgeCount()).toBe(4 * 3);
+    // Each client announced its own start once.
+    expect(call.announcements).toBe(4);
+    const refusedAtPickup = call.relay.refusals;
+    await call.run(SUBSCRIPTION_BACKSTOP_RETRY_MS + 1_000);
+    expect(call.relay.refusals).toBe(refusedAtPickup);
+  }, 60_000);
+
+  it("falls back to the two-second check for a listener whose control channel is down", async () => {
+    call = new FanOutCall(sameRegion(13), {}, WITH_ROOM_SERVICE);
+    for (const id of ["a", "b", "quiet"]) call.addHuman(id);
+    await call.sync();
+    await everyoneSpeaks(call, ["a", "b"]);
+    // Twenty seconds in, both listeners' next check on quiet is over ten
+    // seconds away. Then a's control channel closes.
+    await call.run(20_000);
+    await call.setControlChannel("a", false);
+    await call.run(700);
+    const spokeAt = Date.now();
+    call.startSpeaking("quiet");
+    await call.run(4_000);
+    await call.drainOut();
+
+    // b was told and subscribed at once.
+    expectUnbroken(call, "b", "quiet");
+    expect(call.firstSubscribedFrame("b", "quiet")).toBeLessThanOrEqual(ANNOUNCED_PICKUP_FRAMES);
+    // a could not be told, so its backed-off check came back inside the
+    // two-second bound the moment the channel closed.
+    expectUnbroken(call, "a", "quiet");
+    expect(call.firstSubscribedFrame("a", "quiet")).toBeGreaterThan(ANNOUNCED_PICKUP_FRAMES);
+    expect(call.firstSubscribedFrame("a", "quiet")).toBeLessThanOrEqual(LATE_PICKUP_FRAMES);
+    const first = call.heard("a", "quiet")[0];
+    expect((first?.at ?? Number.NaN) - spokeAt).toBeLessThanOrEqual(
+      SUBSCRIPTION_STEADY_RETRY_MS + REAL_TIME_MS,
+    );
+    expect(call.events("a", "quiet").map((event) => event.detail)).toContain(
+      "audio/quiet now publishing",
+    );
+  }, 60_000);
+
+  it("asks again the moment a dropped control channel is restored", async () => {
+    // An announcement sent while a listener's channel was down never reaches
+    // it. The snapshot that restores the channel prompts a check of every
+    // track still waiting on its publisher.
+    call = new FanOutCall(sameRegion(14), {}, WITH_ROOM_SERVICE);
+    for (const id of ["a", "quiet"]) call.addHuman(id);
+    await call.sync();
+    call.startSpeaking("a");
+    await call.run(20_000);
+    await call.setControlChannel("a", false);
+    call.startSpeaking("quiet");
+    await call.run(300);
+    expect(call.heard("a", "quiet")).toEqual([]);
+
+    const restoredAt = Date.now();
+    await call.setControlChannel("a", true);
+    await call.run(2_000);
+    await call.drainOut();
+
+    expectUnbroken(call, "a", "quiet");
+    const first = call.heard("a", "quiet")[0];
+    expect((first?.at ?? Number.NaN) - restoredAt).toBeLessThanOrEqual(REAL_TIME_MS);
+    expect(call.subscriptionsAccepted("a", "quiet")).toBe(1);
+  }, 60_000);
+
+  it("treats an announcement as a prompt: the relay decides, and repeats are not multiplied", async () => {
+    call = new FanOutCall(sameRegion(15), {}, WITH_ROOM_SERVICE);
+    for (const id of ["a", "quiet"]) call.addHuman(id);
+    await call.sync();
+    call.startSpeaking("a");
+    await call.run(5_000);
+    const refusedBefore = call.relay.refusals;
+
+    // quiet is announced five times in a quarter of a second. It is not publishing.
+    for (let repeat = 0; repeat < 5; repeat += 1) {
+      call.announce("quiet");
+      await call.run(50);
+    }
+
+    // One request reached the relay, which refused it. Nothing is subscribed
+    // and nothing is shown as subscribed.
+    expect(call.relay.refusals - refusedBefore).toBe(1);
+    expect(call.heard("a", "quiet")).toEqual([]);
+    expect(call.subscriptionState("a", "quiet")?.status).toBe("waiting");
+    expect(call.subscriptionsAccepted("a", "quiet")).toBe(0);
+  });
 
   it("hears a late starter from their first words where the relay announces them", async () => {
     // A relay that does announce a new publication is acted on at once: the
@@ -561,6 +717,62 @@ describe("audio fan-out: a bad path costs one listener a moment, not the call it
       );
     }
   });
+
+  it("wins back delay below the skip threshold while the speaker keeps talking", async () => {
+    // A 150 ms stall is too short to skip to live, and b never pauses, so
+    // there is no silence to trim. Only playing b slightly fast hands the
+    // delay back.
+    const stallMs = 150;
+    expect(stallMs).toBeLessThan(MAXIMUM_PLAYOUT_BACKLOG_MS);
+    const stall = stalledEdge(2_000, stallMs);
+    call = new FanOutCall(stall.network);
+    for (const id of ["a", "b"]) call.addHuman(id);
+    await call.sync();
+    await everyoneSpeaks(call, ["a", "b"]);
+    stall.begin();
+    const startedAt = Date.now();
+    await call.run(14_000);
+    await call.drainOut();
+
+    const heard = call.heard("a", "b");
+    const latencies = call.latencies("a", "b");
+    const during = (from: number, to: number) =>
+      latencies.filter((_, index) => {
+        const publishedAt = call?.publishedAt("b", heard[index]?.frame ?? -1) ?? Number.NaN;
+        return publishedAt >= startedAt + from && publishedAt < startedAt + to;
+      });
+    const beforeStall = during(500, 2_000);
+    const rightAfter = during(2_200, 2_600);
+    const settled = during(11_000, 14_000);
+
+    // The stall leaves a standing delay, with no cut: nothing is dropped,
+    // flushed or concealed, and every frame is heard once, in order.
+    expect(median(rightAfter)).toBeGreaterThan(median(beforeStall) + 3 * FRAME_MS);
+    expectUnbroken(call, "a", "b");
+
+    // Without a single pause, that delay comes back to within the catch-up
+    // target of where it started.
+    expect(median(settled)).toBeLessThanOrEqual(median(beforeStall) + CATCH_UP_TARGET_MS);
+    expect(Math.max(...settled)).toBeLessThan(median(rightAfter) - 2 * FRAME_MS);
+
+    // It was done by rate alone, never faster than the bound, and it is
+    // counted and logged.
+    const peak = call.peakPlayoutRatio("a", "b");
+    expect(peak).toBeGreaterThan(1);
+    expect(peak).toBeLessThanOrEqual(MAXIMUM_CATCH_UP_RATIO + 1e-9);
+    const recovered = call.catchUpMs("a", "b");
+    expect(recovered.exposed ? recovered.value : 0).toBeGreaterThanOrEqual(3 * FRAME_MS);
+    expect(recovered.exposed ? recovered.value : 0).toBeLessThanOrEqual(stallMs);
+    expect(
+      call.allEvents("a").some((event) => event.detail.includes("playing slightly fast")),
+    ).toBe(true);
+
+    // The healthy direction never changed speed.
+    expectUnbroken(call, "b", "a");
+    expect(call.peakPlayoutRatio("b", "a")).toBe(1);
+    const untouched = call.catchUpMs("b", "a");
+    expect(untouched.exposed ? untouched.value : Number.NaN).toBe(0);
+  }, 60_000);
 
   it("keeps a persistently jittery path bounded for the whole call", async () => {
     // a <- b is a poor wifi link: every so often delivery hangs for up to

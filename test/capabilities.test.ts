@@ -15,6 +15,7 @@ const healthyRelay: HealthReport = {
   relayCredentialConfigured: true,
   relayCredentialStatus: "available",
   transportVerified: false,
+  transportTraceDraft: null,
   routingEnforcement: "cooperative",
   discovery: "unknown",
 };
@@ -70,6 +71,31 @@ describe("Capabilities Evaluation", () => {
     expect(result.relayProtocols).toEqual(["moqt-18"]);
   });
 
+  it("says which draft the recorded trace was taken on when it is not the pinned one", async () => {
+    const untraced = await evaluateCapabilities(vi.fn().mockResolvedValue(healthyRelay));
+    expect(untraced.relay).toBe("ready");
+    expect(untraced.relayReason).toContain("No Gate 1 trace has been recorded");
+
+    const stale = await evaluateCapabilities(
+      vi.fn().mockResolvedValue({ ...healthyRelay, transportTraceDraft: "16" }),
+    );
+    // Still attempted live: the trace gates the claim, never the attempt.
+    expect(stale.relay).toBe("ready");
+    expect(stale.failure).toBeNull();
+    expect(stale.relayReason).toContain("The recorded Gate 1 trace was taken on draft 16");
+    expect(stale.relayReason).toContain("draft 18 is not yet claimed as verified");
+    expect(stale.relayReason).not.toContain("passed a browser-to-relay trace");
+
+    const verified = await evaluateCapabilities(
+      vi.fn().mockResolvedValue({
+        ...healthyRelay,
+        transportVerified: true,
+        transportTraceDraft: "18",
+      }),
+    );
+    expect(verified.relayReason).toContain("passed a browser-to-relay trace");
+  });
+
   it("handles missing relay endpoint with draft_endpoint_missing failure", async () => {
     const mockHealth: HealthReport = {
       ok: true,
@@ -80,6 +106,7 @@ describe("Capabilities Evaluation", () => {
       relayCredentialConfigured: true,
       relayCredentialStatus: "available",
       transportVerified: false,
+      transportTraceDraft: null,
       routingEnforcement: "cooperative",
       discovery: "unknown",
     };
@@ -101,6 +128,7 @@ describe("Capabilities Evaluation", () => {
       relayCredentialConfigured: false,
       relayCredentialStatus: "missing",
       transportVerified: false,
+      transportTraceDraft: null,
       routingEnforcement: "cooperative",
       discovery: "unknown",
     };
@@ -138,6 +166,7 @@ describe("Capabilities Evaluation", () => {
       relayCredentialConfigured: true,
       relayCredentialStatus: "available",
       transportVerified: false,
+      transportTraceDraft: null,
       routingEnforcement: "cooperative",
       discovery: "unknown",
     };

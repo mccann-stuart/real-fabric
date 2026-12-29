@@ -21,7 +21,7 @@ import {
   type RoutingPreference,
   type TransportStatus,
 } from "../shared/contracts";
-import { configFlag, configValue } from "./env";
+import { configValue, recordedTransportTrace } from "./env";
 import { inspectRelayCredential } from "./relayCredential";
 import { roomError } from "./roomError";
 import { parseAuthPayload } from "./validation";
@@ -50,6 +50,9 @@ const RATE_LIMIT_WINDOW_MS = 10 * 60_000;
 const HEALTH_RATE_LIMIT_WINDOW_MS = 60_000;
 const HEALTH_RATE_LIMIT_REQUESTS = 120;
 const FLOOR_TURN_LEASE_MS = 30_000;
+/** One participant's publication start is broadcast at most this often. */
+export const PUBLICATION_ANNOUNCE_INTERVAL_MS = 1_000;
+const PUBLICATION_ANNOUNCE_MEMORY = 256;
 
 interface ParticipantRow {
   [key: string]: SqlStorageValue;
@@ -112,6 +115,12 @@ export interface ParticipantCredential {
 }
 
 export class Room extends DurableObject<Env> {
+  /**
+   * When each participant last announced a publication. A cache only: it
+   * throttles a broadcast and holds nothing a restart would need back.
+   */
+  private readonly publicationAnnouncedAt = new Map<string, number>();
+
   checkCreationRateLimit(now: number): boolean {
     this.ensureRateTable();
     const cutoff = now - RATE_LIMIT_WINDOW_MS;
@@ -310,6 +319,37 @@ export class Room extends DurableObject<Env> {
     await this.rescheduleAlarm();
     this.broadcast({ type: "participant_changed", participantId, state: "reconnecting", at: now });
     return this.snapshot(participantId);
+  }
+
+  /**
+   * FR7 discovery over the control channel. The draft-18 relay accepts
+   * SUBSCRIBE_NAMESPACE yet tells nobody when a track is first published, so a
+   * publisher says so here once its PUBLISH is accepted, and each listener asks
+   * the relay for the track at once instead of at its next periodic check.
+   *
+   * This is not the activity report SEC-13 removed. Nothing is stored, a
+   * participant can announce only its own track, and a listener treats the
+   * event as a prompt to send SUBSCRIBE: the relay's answer, never this claim,
+   * decides whether a track exists or is shown as subscribed.
+   */
+  async announcePublication(credential: ParticipantCredential): Promise<boolean> {
+    const participant = await this.assertParticipant(
+      credential.participantId,
+      credential.rejoinToken,
+    );
+    const now = Date.now();
+    const last = this.publicationAnnouncedAt.get(participant.id);
+    // Each broadcast makes every listener send one request to the relay, so a
+    // participant cannot turn this into a way to drive that traffic.
+    if (last !== undefined && now - last < PUBLICATION_ANNOUNCE_INTERVAL_MS) return false;
+    if (this.publicationAnnouncedAt.size >= PUBLICATION_ANNOUNCE_MEMORY) {
+      for (const [id, at] of this.publicationAnnouncedAt) {
+        if (now - at >= PUBLICATION_ANNOUNCE_INTERVAL_MS) this.publicationAnnouncedAt.delete(id);
+      }
+    }
+    this.publicationAnnouncedAt.set(participant.id, now);
+    this.broadcast({ type: "publication_started", participantId: participant.id, at: now });
+    return true;
   }
 
   /**
@@ -1088,12 +1128,13 @@ export class Room extends DurableObject<Env> {
   private transportStatus(): TransportStatus {
     const draft = this.pinnedDraft();
     const endpoint = configValue(this.env.MOQ_RELAY_URL);
-    const traceVerified = configFlag(this.env.MOQT_TRANSPORT_VERIFIED);
+    const { verified: traceVerified, traceDraft } = recordedTransportTrace(this.env);
     const shared = {
       draft,
       endpoint,
       endpointName: endpointName(endpoint),
       traceVerified,
+      traceDraft,
       discovery: this.discoveryMechanism(),
       routingEnforcement: this.routingEnforcement(),
     };
@@ -1127,7 +1168,9 @@ export class Room extends DurableObject<Env> {
       failure: null,
       reason: traceVerified
         ? `MOQT draft ${draft} passed a browser-to-relay trace on ${shared.endpointName}.`
-        : `MOQT draft ${draft} is configured on ${shared.endpointName} and will be attempted live. No Gate 1 browser-to-relay trace has been recorded yet, so transport is not claimed as verified.`,
+        : traceDraft
+          ? `MOQT draft ${draft} is configured on ${shared.endpointName} and will be attempted live. The recorded Gate 1 trace was taken on draft ${traceDraft}, not draft ${draft}, so transport on this draft is not claimed as verified.`
+          : `MOQT draft ${draft} is configured on ${shared.endpointName} and will be attempted live. No Gate 1 browser-to-relay trace has been recorded yet, so transport is not claimed as verified.`,
     };
   }
 

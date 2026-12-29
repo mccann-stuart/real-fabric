@@ -5,8 +5,13 @@ import { TrackPlayer } from "../../src/client/audio/TrackPlayer";
 import { RoomSession, type SessionPhase } from "../../src/client/session/RoomSession";
 import type { SessionEvent } from "../../src/client/session/SessionEventLog";
 import { MoqTransportError } from "../../src/client/transport/MoqTransportAdapter";
-import type { Participant, RoomSnapshot, RoutingPreference } from "../../src/shared/contracts";
-import { measured, notExposed } from "../../src/shared/measurement";
+import type {
+  Participant,
+  RoomEvent,
+  RoomSnapshot,
+  RoutingPreference,
+} from "../../src/shared/contracts";
+import { type Measurement, measured, notExposed } from "../../src/shared/measurement";
 import { audioTrack, type TrackAddress, trackKey } from "../../src/shared/tracks";
 
 /**
@@ -19,9 +24,11 @@ import { audioTrack, type TrackAddress, trackKey } from "../../src/shared/tracks
  *
  * Modelled: the relay (an in-memory fan-out with a per-edge network model,
  * answering as the live draft-18 relay was observed to: a subscription to a
- * track nobody publishes yet is refused, and nothing announces a late start),
- * the clock (fake timers, advanced a millisecond at a time), the Opus codec
- * and the mixing worklet. A result here is evidence about the client's routing
+ * track nobody publishes yet is refused, and the relay announces no late
+ * start), the room service's publication announcement over the control
+ * channel (only where a test turns the channel on), the clock (fake timers,
+ * advanced a millisecond at a time), the Opus codec and the mixing worklet,
+ * including its per-track playout ratio. A result here is evidence about the client's routing
  * and timing logic. It is not a browser-to-relay trace and not an acoustic
  * measurement.
  */
@@ -110,18 +117,22 @@ function capturedFrame(publisher: number, frame: number): EncodedAudioChunk {
 /**
  * Stands in for the mixing worklet and records when each frame is heard.
  *
- * It keeps the worklet's one timing property: a track's ring is played in
- * order at the output rate and nothing in it is skipped. So a frame handed
- * over while earlier audio is still queued is heard only once that has played,
- * which is how a burst after a stall becomes standing delay.
+ * It keeps the worklet's two timing properties. A track's ring is played in
+ * order and nothing in it is skipped, so a frame handed over while earlier
+ * audio is still queued is heard only once that has played, which is how a
+ * burst after a stall becomes standing delay. And the ring is consumed at the
+ * track's playout ratio, so a ratio above one plays queued audio sooner.
  */
 class RecordingMixer {
   readonly tracks = new Set<string>();
   readonly played = new Map<string, PlayedFrame[]>();
   readonly concealed = new Map<string, number>();
   readonly flushes = new Map<string, number>();
+  /** The highest playout ratio each track was ever given. */
+  readonly peakRatio = new Map<string, number>();
   /** Per track, the time at which everything queued so far will have played. */
   private readonly queuedUntil = new Map<string, number>();
+  private readonly ratios = new Map<string, number>();
 
   addTrack(trackId: string): void {
     this.tracks.add(trackId);
@@ -129,11 +140,15 @@ class RecordingMixer {
   removeTrack(trackId: string): void {
     this.tracks.delete(trackId);
     this.queuedUntil.delete(trackId);
+    this.ratios.delete(trackId);
   }
   pushSamples(trackId: string, samples: Float32Array): void {
     const now = Date.now();
     const startsAt = Math.max(now, this.queuedUntil.get(trackId) ?? 0);
-    this.queuedUntil.set(trackId, startsAt + AUDIO_FRAME_DURATION_MS);
+    this.queuedUntil.set(
+      trackId,
+      startsAt + AUDIO_FRAME_DURATION_MS / (this.ratios.get(trackId) ?? 1),
+    );
     const identity = decodedFrames.get(samples);
     if (!identity) {
       this.concealed.set(trackId, (this.concealed.get(trackId) ?? 0) + 1);
@@ -161,7 +176,16 @@ class RecordingMixer {
     return Math.max(0, (this.queuedUntil.get(trackId) ?? 0) - Date.now());
   }
   setTrackActive(): void {}
-  setRatio(): void {}
+  /** Audio already queued plays out at the new rate from now on. */
+  setRatio(trackId: string, ratio: number): void {
+    const now = Date.now();
+    const scale = (this.ratios.get(trackId) ?? 1) / ratio;
+    this.ratios.set(trackId, ratio);
+    this.peakRatio.set(trackId, Math.max(this.peakRatio.get(trackId) ?? 1, ratio));
+    const retime = (at: number) => (at <= now ? at : now + (at - now) * scale);
+    this.queuedUntil.set(trackId, retime(this.queuedUntil.get(trackId) ?? 0));
+    for (const played of this.played.get(trackId) ?? []) played.at = retime(played.at);
+  }
   stats(): [] {
     return [];
   }
@@ -201,6 +225,17 @@ export interface RelayBehaviour {
    * default is silence and the client has to find late starters by itself.
    */
   announcesPublications?: boolean;
+}
+
+export interface RoomServiceBehaviour {
+  /**
+   * Whether each client holds an authenticated control channel, over which the
+   * room service announces a publication the relay has accepted. Off by
+   * default, which is the call as it is with the control channel down.
+   */
+  controlChannel?: boolean;
+  /** How long an announcement takes to reach a listener. */
+  announcementDelayMs?: number;
 }
 
 /**
@@ -276,8 +311,9 @@ class FanOutRelay {
     // announcement starts at the next object: there is no cache to replay from.
     if (objectIndex === 0) {
       this.publishers.set(key, publisherId);
-      if (!this.behaviour.announcesPublications) return;
+      // Accepting a publication starts work on the publisher's side too.
       this.controlActivity = true;
+      if (!this.behaviour.announcesPublications) return;
       for (const [participantId, announce] of this.announcements) {
         if (participantId !== publisherId) announce();
       }
@@ -353,6 +389,9 @@ interface SessionInternals {
   mixer: MixerGraph;
   capture: object;
   players: Map<string, TrackPlayer>;
+  controlLive: boolean;
+  applyEvent(event: RoomEvent): void;
+  tightenWaitingSubscriptions(): void;
   transport: {
     publish: unknown;
     subscribe: unknown;
@@ -393,7 +432,14 @@ export class FanOutCall {
   private readonly originalAccept = TrackPlayer.prototype.accept;
   private ended = false;
 
-  constructor(network: NetworkModel, behaviour: RelayBehaviour = {}) {
+  /** Publication announcements the room service accepted from clients. */
+  announcements = 0;
+
+  constructor(
+    network: NetworkModel,
+    behaviour: RelayBehaviour = {},
+    private readonly roomService: RoomServiceBehaviour = {},
+  ) {
     this.relay = new FanOutRelay(network, behaviour);
     acceptedObjects = 0;
     const originalAccept = this.originalAccept;
@@ -403,6 +449,18 @@ export class FanOutCall {
     };
     vi.stubGlobal("AudioDecoder", FakeAudioDecoder);
     vi.stubGlobal("EncodedAudioChunk", FakeEncodedAudioChunk);
+    // The room service's one route this harness models: a client reporting
+    // that the relay accepted its publication.
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = typeof input === "string" ? input : input instanceof URL ? input.pathname : "";
+      if (!this.roomService.controlChannel || !path.endsWith("/publication")) {
+        throw new TypeError("The room service is not reachable in this call.");
+      }
+      const body = JSON.parse(String(init?.body ?? "{}")) as { participantId?: string };
+      this.announcements += 1;
+      this.announce(body.participantId ?? "");
+      return Response.json({ announced: true });
+    });
     vi.useFakeTimers();
     vi.setSystemTime(EPOCH_MS);
   }
@@ -423,6 +481,7 @@ export class FanOutCall {
     const internal = session as unknown as SessionInternals;
     internal.phase = { name: "live" };
     internal.mixer = mixer as unknown as MixerGraph;
+    internal.controlLive = this.roomService.controlChannel === true;
     const client = this.relay.connect(id, () =>
       internal.transport.callbacks.onNamespacePublished?.(),
     );
@@ -483,6 +542,35 @@ export class FanOutCall {
     member.state = "left";
     this.relay.disconnect(id);
     await this.sync();
+  }
+
+  /**
+   * The room service broadcasting that a participant's publication started.
+   * It reaches every other client whose control channel is up at that moment.
+   */
+  announce(publisherId: string): void {
+    setTimeout(() => {
+      for (const member of this.members.values()) {
+        if (member.id === publisherId || member.state === "left") continue;
+        if (!member.internal?.controlLive) continue;
+        member.internal.applyEvent({
+          type: "publication_started",
+          participantId: publisherId,
+          at: Date.now(),
+        });
+      }
+      this.relay.controlActivity = true;
+    }, this.roomService.announcementDelayMs ?? 0);
+  }
+
+  /** Closes one client's control channel, or restores it with a fresh snapshot. */
+  async setControlChannel(id: string, up: boolean): Promise<void> {
+    const internal = this.member(id).internal;
+    if (!internal) return;
+    internal.controlLive = up;
+    if (up) internal.applyEvent({ type: "snapshot", room: this.snapshot(), at: Date.now() });
+    else internal.tightenWaitingSubscriptions();
+    await this.macrotask();
   }
 
   /** Delivers the current membership to every client, as a control-plane snapshot would. */
@@ -598,6 +686,26 @@ export class FanOutCall {
     return this.player(listenerId, publisherId)?.buffer.lateDrops ?? 0;
   }
 
+  /** The fastest the listener ever played one publisher's track, as a ratio of real time. */
+  peakPlayoutRatio(listenerId: string, publisherId: string): number {
+    const mixer = this.member(listenerId).mixer;
+    return mixer?.peakRatio.get(trackKey(audioTrack(ROOM_CODE, publisherId))) ?? 1;
+  }
+
+  /** Delay the listener counts as recovered by playing one publisher's track slightly fast. */
+  catchUpMs(listenerId: string, publisherId: string): Measurement<number> {
+    return (
+      this.player(listenerId, publisherId)?.objectStats().catchUpMs ??
+      notExposed("The listener has no player for this track.")
+    );
+  }
+
+  /** Everything in the listener's event log, oldest first. */
+  allEvents(listenerId: string): SessionEvent[] {
+    const events = this.member(listenerId).internal?.snapshot().events ?? [];
+    return [...events].sort((a, b) => a.at - b.at);
+  }
+
   /** How often the listener emptied its queue for one publisher. */
   flushes(listenerId: string, publisherId: string): number {
     const mixer = this.member(listenerId).mixer;
@@ -696,6 +804,7 @@ export class FanOutCall {
         endpoint: "https://relay.test",
         endpointName: "test relay",
         traceVerified: false,
+        traceDraft: null,
         failure: null,
         reason: "",
         discovery: "subscribe_namespace",
