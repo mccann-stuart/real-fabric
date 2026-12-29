@@ -117,9 +117,16 @@ export interface TransportStatus {
    * H1 and Gate 1 exit: whether a browser-to-relay trace has been recorded for
    * this endpoint. Deliberately separate from `availability`. An endpoint being
    * configured is reason enough to attempt a real session; only a recorded
-   * trace is reason enough to claim one works.
+   * trace is reason enough to claim one works. True only when that trace was
+   * taken on the draft in `draft`.
    */
   traceVerified: boolean;
+  /**
+   * The draft the recorded Gate 1 trace was taken on, or null when none is
+   * recorded. When it differs from `draft`, the trace says nothing about the
+   * transport in use and `traceVerified` is false.
+   */
+  traceDraft: MoqDraft | null;
   /** §10 row in effect when availability is not `available`. */
   failure: FailureCode | null;
   reason: string;
@@ -170,6 +177,12 @@ export interface ApiError {
 export type RoomEvent =
   | { type: "snapshot"; room: RoomSnapshot; at: number }
   | { type: "participant_changed"; participantId: string; state: ParticipantState; at: number }
+  /**
+   * FR7 discovery over the control channel: the relay has just accepted this
+   * participant's publication. Advisory — it prompts a listener to ask the
+   * relay for the track, and the relay's answer decides whether it exists.
+   */
+  | { type: "publication_started"; participantId: string; at: number }
   | { type: "routing_changed"; aiId: string; at: number }
   | { type: "ai_pipeline_changed"; aiId: string; pipeline: AiPipelineState; at: number }
   | { type: "floor_changed"; holderId: string | null; queue: string[]; at: number }

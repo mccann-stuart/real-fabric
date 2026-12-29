@@ -210,7 +210,9 @@ export async function evaluateCapabilities(
       relay = "ready";
       relayReason = health.transportVerified
         ? `MOQT draft ${health.draft} on ${endpoint} passed a browser-to-relay trace. Inbound routing is ${health.routingEnforcement}; discovery is ${health.discovery}.`
-        : `MOQT draft ${health.draft} on ${endpoint} is configured and will be attempted live. No Gate 1 trace has been recorded, so transport is not yet claimed as verified.`;
+        : health.transportTraceDraft
+          ? `MOQT draft ${health.draft} on ${endpoint} is configured and will be attempted live. The recorded Gate 1 trace was taken on draft ${health.transportTraceDraft}, so transport on draft ${health.draft} is not yet claimed as verified.`
+          : `MOQT draft ${health.draft} on ${endpoint} is configured and will be attempted live. No Gate 1 trace has been recorded, so transport is not yet claimed as verified.`;
     }
   } catch {
     relayReason = "The room service or relay probe could not be reached.";

@@ -17,6 +17,7 @@ export default defineConfig({
           MOQ_RELAY_TOKEN:
             "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJleHAiOjQxMDI0NDQ4MDB9.test-signature",
           MOQT_TRANSPORT_VERIFIED: "false",
+          MOQT_TRANSPORT_TRACE_DRAFT: "",
           MOQ_ROUTING_ENFORCEMENT: "cooperative",
           MOQ_DISCOVERY: "unknown",
         },

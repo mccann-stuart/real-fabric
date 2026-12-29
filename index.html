@@ -9,9 +9,41 @@
     />
     <meta name="theme-color" content="#080a0c" />
     <title>Real Fabric</title>
+    <style>
+      /* Shown only if the application has not replaced it after six seconds, so
+         a bundle that fails to load is a stated failure and not a blank page. */
+      .boot-notice {
+        position: fixed;
+        inset: 0;
+        margin: 0;
+        padding: 18vh 24px 0;
+        background: #07090a;
+        color: #f4f4f1;
+        font: 16px/1.5 ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        visibility: hidden;
+        animation: boot-notice-reveal 0s linear 6s forwards;
+      }
+      .boot-notice > * {
+        max-width: 34rem;
+        margin: 0 auto 12px;
+      }
+      @keyframes boot-notice-reveal {
+        to {
+          visibility: visible;
+        }
+      }
+    </style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div class="boot-notice">
+        <p><strong>Real Fabric has not started.</strong></p>
+        <p>
+          The application script has not loaded. Reload the page. If this message returns, the
+          script is missing from the deployed version.
+        </p>
+      </div>
+    </div>
     <script type="module" src="/src/client/main.tsx"></script>
   </body>
 </html>

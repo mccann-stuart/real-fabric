@@ -104,6 +104,7 @@ describe("Real Fabric Worker", () => {
       relayCredentialStatus: "available",
       // Gate 1 has not run. Naming the endpoint is not claiming it works.
       transportVerified: false,
+      transportTraceDraft: null,
       routingEnforcement: "cooperative",
       discovery: "unknown",
     });
@@ -859,6 +860,195 @@ describe("Real Fabric Worker", () => {
     const sanitizedId = invalidRes.headers.get("x-correlation-id");
     expect(sanitizedId).not.toBe("invalid header with spaces\n\r");
     expect(sanitizedId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+  });
+});
+
+describe("publication announcements over the control channel (FR7)", () => {
+  const BASE = "https://real-fabric.test";
+
+  async function createAndJoin(address: string) {
+    const headers = { "content-type": "application/json", "cf-connecting-ip": address };
+    const createdResponse = await SELF.fetch(`${BASE}/api/rooms`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ displayName: "Ada" }),
+    });
+    expect(createdResponse.status).toBe(201);
+    const created = (await createdResponse.json()) as CreateRoomResponse;
+    const joinedResponse = await SELF.fetch(`${BASE}/api/rooms/${created.room.code}/join`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ displayName: "Grace" }),
+    });
+    expect(joinedResponse.status).toBe(200);
+    const joined = (await joinedResponse.json()) as CreateRoomResponse;
+    return { code: created.room.code, publisher: created, listener: joined, address };
+  }
+
+  /** An authenticated control socket, with everything it is sent kept in order. */
+  async function controlSocket(code: string, member: CreateRoomResponse) {
+    const response = await SELF.fetch(`${BASE}/api/rooms/${code}/events`, {
+      headers: { upgrade: "websocket" },
+    });
+    expect(response.status).toBe(101);
+    const socket = response.webSocket as WebSocket;
+    socket.accept();
+    const received: string[] = [];
+    socket.addEventListener("message", (message) => {
+      received.push(String(message.data));
+    });
+    const snapshot = nextMessage(socket);
+    socket.send(
+      JSON.stringify({
+        type: "auth",
+        participantId: member.participant.id,
+        token: member.rejoinToken,
+      }),
+    );
+    await snapshot;
+    /** Everything the room service sent before this returns has arrived. */
+    const settle = async () => {
+      const pong = new Promise<void>((resolve) => {
+        const listener = (message: MessageEvent) => {
+          if (message.data !== "pong") return;
+          socket.removeEventListener("message", listener);
+          resolve();
+        };
+        socket.addEventListener("message", listener);
+      });
+      socket.send("ping");
+      await pong;
+    };
+    const announcements = () =>
+      received
+        .filter((data) => data !== "pong")
+        .map((data) => JSON.parse(data) as { type: string })
+        .filter((event) => event.type === "publication_started");
+    return { socket, settle, announcements };
+  }
+
+  function announce(code: string, member: CreateRoomResponse, address: string, token?: string) {
+    return SELF.fetch(`${BASE}/api/rooms/${code}/publication`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": address },
+      body: JSON.stringify({
+        participantId: member.participant.id,
+        rejoinToken: token ?? member.rejoinToken,
+      }),
+    });
+  }
+
+  it("tells every connected listener that a participant's track has started", async () => {
+    const { code, publisher, listener, address } = await createAndJoin("198.51.100.11");
+    const listening = await controlSocket(code, listener);
+    const publishing = await controlSocket(code, publisher);
+    const before = Date.now();
+
+    const response = await announce(code, publisher, address);
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ announced: true });
+    await listening.settle();
+    await publishing.settle();
+    // The participant, and when: nothing about the audio, and no name.
+    expect(listening.announcements()).toEqual([
+      {
+        type: "publication_started",
+        participantId: publisher.participant.id,
+        at: expect.any(Number),
+      },
+    ]);
+    const [event] = listening.announcements() as unknown as { at: number }[];
+    expect(event?.at).toBeGreaterThanOrEqual(before);
+    expect(publishing.announcements()).toHaveLength(1);
+    listening.socket.close(1000, "test complete");
+    publishing.socket.close(1000, "test complete");
+  });
+
+  it("does not repeat an announcement inside a second, and allows it again afterwards", async () => {
+    const { code, publisher, listener, address } = await createAndJoin("198.51.100.12");
+    const listening = await controlSocket(code, listener);
+
+    expect(await (await announce(code, publisher, address)).json()).toEqual({ announced: true });
+    const repeated = await announce(code, publisher, address);
+    // Refused quietly: each broadcast makes every listener ask the relay.
+    expect(repeated.status).toBe(200);
+    expect(await repeated.json()).toEqual({ announced: false });
+    await listening.settle();
+    expect(listening.announcements()).toHaveLength(1);
+
+    // Another participant is not held back by the first one's announcement.
+    expect(await (await announce(code, listener, address)).json()).toEqual({ announced: true });
+
+    const rooms = env.ROOMS;
+    if (!rooms) throw new Error("The ROOMS binding is required.");
+    await runInDurableObject(rooms.getByName(code), async (instance) => {
+      const announced = (instance as unknown as { publicationAnnouncedAt: Map<string, number> })
+        .publicationAnnouncedAt;
+      announced.set(publisher.participant.id, Date.now() - 1_000);
+    });
+    expect(await (await announce(code, publisher, address)).json()).toEqual({ announced: true });
+    await listening.settle();
+    expect(listening.announcements()).toHaveLength(3);
+    listening.socket.close(1000, "test complete");
+  });
+
+  it("stores nothing: an announcement is a prompt, not room state", async () => {
+    const { code, publisher, address } = await createAndJoin("198.51.100.13");
+    const before = await (await SELF.fetch(`${BASE}/api/rooms/${code}`)).json();
+    const rooms = env.ROOMS;
+    if (!rooms) throw new Error("The ROOMS binding is required.");
+    const tables = () =>
+      runInDurableObject(rooms.getByName(code), async (_instance, state) =>
+        state.storage.sql
+          .exec<{ name: string }>(
+            "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+          )
+          .toArray()
+          .map((row) => row.name),
+      );
+    const tablesBefore = await tables();
+
+    expect((await announce(code, publisher, address)).status).toBe(200);
+
+    expect(await tables()).toEqual(tablesBefore);
+    expect(await (await SELF.fetch(`${BASE}/api/rooms/${code}`)).json()).toEqual(before);
+  });
+
+  it("refuses an announcement made with someone else's or no valid credential", async () => {
+    const { code, publisher, listener, address } = await createAndJoin("198.51.100.14");
+    const listening = await controlSocket(code, listener);
+
+    // The listener's token cannot announce the publisher's track.
+    const response = await announce(code, publisher, address, listener.rejoinToken);
+
+    expect(response.status).toBe(401);
+    expect(await response.json()).toMatchObject({ error: { code: "participant_auth_failed" } });
+    await listening.settle();
+    expect(listening.announcements()).toHaveLength(0);
+    listening.socket.close(1000, "test complete");
+  });
+
+  it("refuses an unknown room without allocating state for it (SEC-11)", async () => {
+    const code = "UNKNOWNPUBLICATION01";
+    const response = await SELF.fetch(`${BASE}/api/rooms/${code}/publication`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "cf-connecting-ip": "198.51.100.15" },
+      body: JSON.stringify({ participantId: "nobody", rejoinToken: "nothing" }),
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toMatchObject({ error: { code: "room_not_found" } });
+    const rooms = env.ROOMS;
+    if (!rooms) throw new Error("The ROOMS binding is required.");
+    await runInDurableObject(rooms.getByName(code), async (_instance, state) => {
+      const tables = state.storage.sql
+        .exec<{ name: string }>(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('schema_meta', 'room_meta', 'participants')",
+        )
+        .toArray();
+      expect(tables).toHaveLength(0);
+    });
   });
 });
 

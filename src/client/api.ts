@@ -27,8 +27,10 @@ export interface HealthReport {
   relayCredentialConfigured: boolean;
   /** Local structure and expiry status; never exposes token material or claims signature validity. */
   relayCredentialStatus: RelayCredentialStatus;
-  /** Gate 1 exit: whether a browser-to-relay trace has been recorded. */
+  /** Gate 1 exit: whether a browser-to-relay trace has been recorded on `draft`. */
   transportVerified: boolean;
+  /** The draft the recorded trace was taken on; null when none is recorded. */
+  transportTraceDraft: string | null;
   routingEnforcement: "enforced" | "cooperative";
   discovery: string;
 }
@@ -103,6 +105,19 @@ export async function updateRouting(
     hearsMe,
     iHearIt,
   });
+}
+
+/**
+ * FR7: tells the room service that the relay accepted this participant's
+ * publication, so listeners ask for the track at once. Resolves to whether the
+ * room service passed it on; it throttles repeats.
+ */
+export async function announcePublication(session: StoredSession): Promise<boolean> {
+  const result = await post<{ announced: boolean }>(
+    roomPath(session.code, "publication"),
+    credential(session),
+  );
+  return result.announced;
 }
 
 /**

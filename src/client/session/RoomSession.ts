@@ -15,7 +15,13 @@ import {
   roomNamespace,
   trackKey,
 } from "../../shared/tracks";
-import { fetchRoom, roomEventsUrl, type StoredSession, updateRouting } from "../api";
+import {
+  announcePublication,
+  fetchRoom,
+  roomEventsUrl,
+  type StoredSession,
+  updateRouting,
+} from "../api";
 import { CaptureController } from "../audio/CaptureController";
 import {
   DegradationLadder,
@@ -94,6 +100,8 @@ export interface SessionMetrics {
   comfortNoiseFrames: Measurement<number>;
   /** Not-speaking frames consumed unplayed to hand standing delay back at a pause. */
   trimmedSilenceFrames: Measurement<number>;
+  /** Standing delay handed back during speech by playing a track slightly fast. */
+  catchUpMs: Measurement<number>;
   lastRoutingChangeMs: Measurement<number>;
   reconnects: Measurement<number>;
   dtxEnabled: Measurement<boolean>;
@@ -187,21 +195,45 @@ const STABLE_TRANSPORT_MS = 5_000;
 /** Quick attempts first: most participants start audio within moments of each other. */
 export const SUBSCRIPTION_RETRY_DELAYS_MS = [500, 1_000, 2_000] as const;
 /**
- * Then a steady check for as long as the track is wanted. A participant may
- * start audio at any point in the call, and the relay is not relied upon to
- * announce it, so this interval bounds how long their first words go unheard.
+ * The check used while nothing can announce a late start. The relay does not,
+ * and with the control channel down the room service cannot either, so this
+ * interval then bounds how long a late starter's first words go unheard.
  */
 export const SUBSCRIPTION_STEADY_RETRY_MS = 2_000;
+/**
+ * While the control channel is up, the room service announces a publication
+ * the moment the relay accepts it and a listener subscribes on that. The
+ * periodic check is then only a backstop for an announcement that never
+ * arrived, so it backs off to this interval rather than asking the relay every
+ * two seconds for every participant who has not started audio.
+ */
+export const SUBSCRIPTION_BACKSTOP_RETRY_MS = 30_000;
+/** A participant's announcements prompt at most one extra relay request per interval. */
+export const PUBLICATION_ANNOUNCEMENT_MIN_INTERVAL_MS = 1_000;
+/** Attempts at telling the room service that this participant's track started. */
+const PUBLICATION_ANNOUNCE_DELAYS_MS = [0, 400, 1_500] as const;
 
 interface SubscriptionRetry {
   attempt: number;
   nextAttemptAt: number | null;
   reason: string;
   publisherNotReady: boolean;
+  /** The next attempt was prompted by the room service, not by the timer. */
+  announced?: boolean;
 }
 
-export function subscriptionRetryDelay(attempt: number): number {
-  return SUBSCRIPTION_RETRY_DELAYS_MS[attempt - 1] ?? SUBSCRIPTION_STEADY_RETRY_MS;
+/**
+ * How long to wait before asking the relay again for a track nobody publishes
+ * yet. `announcements` says whether the room service can currently tell this
+ * listener about a late start: if it can, the wait keeps doubling up to the
+ * backstop; if it cannot, the steady check is all there is.
+ */
+export function subscriptionRetryDelay(attempt: number, announcements = false): number {
+  const quick = SUBSCRIPTION_RETRY_DELAYS_MS[attempt - 1];
+  if (quick !== undefined) return quick;
+  if (!announcements) return SUBSCRIPTION_STEADY_RETRY_MS;
+  const doublings = attempt - SUBSCRIPTION_RETRY_DELAYS_MS.length;
+  return Math.min(SUBSCRIPTION_BACKSTOP_RETRY_MS, SUBSCRIPTION_STEADY_RETRY_MS * 2 ** doublings);
 }
 
 /** Past the quick attempts, a check that finds no publisher is not worth an event. */
@@ -246,6 +278,9 @@ export class RoomSession {
   private readonly subscriptionIntent = new Map<string, boolean>();
   private readonly subscriptionRetries = new Map<string, SubscriptionRetry>();
   private readonly subscriptionsOpening = new Set<string>();
+  /** Announced while a request for the same track was already in flight. */
+  private readonly announcedWhileOpening = new Set<string>();
+  private readonly lastAnnouncedCheckAt = new Map<string, number>();
   private readonly lastDriftEventAt = new Map<string, number>();
   private readonly uncorrectableDriftParticipants = new Set<string>();
   private readonly now: () => number;
@@ -293,6 +328,11 @@ export class RoomSession {
   private controlRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private subscriptionRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private controlReconnectAttempt = 0;
+  /**
+   * True between the control channel's authenticated snapshot and its close:
+   * the only time the room service can announce a late publication here.
+   */
+  private controlLive = false;
   private publicationFailureHandling = false;
   private pendingTransportTermination: MoqTransportError | null = null;
   private closed = false;
@@ -460,6 +500,7 @@ export class RoomSession {
     this.drainTimer = null;
     this.clearSubscriptionRetryTimer();
     this.subscriptionsOpening.clear();
+    this.announcedWhileOpening.clear();
     this.subscriptionRetries.clear();
     this.closePlayers();
     this.lastDriftEventAt.clear();
@@ -686,6 +727,7 @@ export class RoomSession {
     this.lastDriftEventAt.clear();
     this.underrunWindow.reset();
     this.subscriptionsOpening.clear();
+    this.announcedWhileOpening.clear();
     this.subscriptionRetries.clear();
     this.clearSubscriptionRetryTimer();
     if (this.publishing || this.captureMode.name === "opening_publication") {
@@ -896,6 +938,34 @@ export class RoomSession {
     this.log.record("publish", `audio/${this.options.session.participantId}`);
     this.telemetry.record({ type: "publication_opened" });
     this.emit();
+    void this.announcePublicationStart();
+  }
+
+  /**
+   * FR7: the relay tells nobody that this track now exists, so the room
+   * service does, over the control channel. Best effort and never audio: a
+   * listener the announcement does not reach still finds the track at its next
+   * periodic check.
+   */
+  private async announcePublicationStart(): Promise<void> {
+    const generation = this.audioGeneration;
+    let reason = "The room service could not be reached.";
+    for (const delayMs of PUBLICATION_ANNOUNCE_DELAYS_MS) {
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      if (this.closed || !this.publishing || generation !== this.audioGeneration) return;
+      try {
+        await announcePublication(this.options.session);
+        return;
+      } catch (error) {
+        if (error instanceof Error) reason = error.message;
+      }
+    }
+    if (this.closed || !this.publishing || generation !== this.audioGeneration) return;
+    this.log.record(
+      "publish",
+      `audio/${this.options.session.participantId} start was not announced over the control channel (${reason}). Listeners find the track at their next periodic check.`,
+    );
+    this.emit();
   }
 
   private async handlePublicationFailure(error: unknown): Promise<void> {
@@ -1021,6 +1091,15 @@ export class RoomSession {
               { subject: participantId },
             );
           },
+          onCatchUp: (_trackId, behindMs) => {
+            // Bounded latency is kept by a visible adaptation, never a silent one.
+            this.raise("audio_behind");
+            this.log.record(
+              "degradation",
+              `${behindMs} ms behind live; playing slightly fast to catch up without a cut`,
+              { subject: participantId },
+            );
+          },
           onSkipToLive: (_trackId, frames) => {
             // §10.5: stale audio is dropped and counted so latency stays bounded.
             this.raise("audio_behind");
@@ -1045,7 +1124,16 @@ export class RoomSession {
       // for as long as they stay silent. Only its outcome is worth an event.
       const quiet = isSteadyRetry(retry);
       this.subscriptionsOpening.add(participantId);
-      if (!quiet) {
+      this.announcedWhileOpening.delete(participantId);
+      if (retry?.announced) {
+        // FR7: say which mechanism found this track.
+        this.log.record(
+          "subscribe",
+          `audio/${participantId} announced over the room control channel`,
+          { subject: participantId },
+        );
+        this.emit();
+      } else if (!quiet) {
         this.log.record("subscribe", `audio/${participantId}`, { subject: participantId });
         this.emit();
       }
@@ -1053,6 +1141,7 @@ export class RoomSession {
       try {
         const stream = await this.transport.subscribe(track);
         this.subscriptionsOpening.delete(participantId);
+        this.announcedWhileOpening.delete(participantId);
         this.subscriptionRetries.delete(participantId);
         if (quiet) {
           this.log.record("subscribe", `audio/${participantId} now publishing`, {
@@ -1074,20 +1163,31 @@ export class RoomSession {
         player.close();
         const reason = error instanceof Error ? error.message : "Subscribe failed.";
         if (isTrackNotFoundError(error)) {
-          const attempt = (retry?.publisherNotReady ? retry.attempt : 0) + 1;
-          const delayMs = subscriptionRetryDelay(attempt);
+          // An announcement that landed while this request was in flight means
+          // the request may have reached the relay just ahead of the PUBLISH.
+          // Ask again at once, and restart the quick attempts behind it.
+          const announcedMeanwhile = this.announcedWhileOpening.delete(participantId);
+          const attempt = announcedMeanwhile
+            ? 0
+            : (retry?.publisherNotReady ? retry.attempt : 0) + 1;
+          const delayMs = announcedMeanwhile
+            ? 0
+            : subscriptionRetryDelay(attempt, this.controlLive);
           this.subscriptionRetries.set(participantId, {
             attempt,
             nextAttemptAt: this.now() + delayMs,
             reason,
             publisherNotReady: true,
+            ...(announcedMeanwhile ? { announced: true } : {}),
           });
-          if (!quiet) {
+          if (!quiet && !announcedMeanwhile) {
             this.log.record(
               "subscribe",
               attempt < SUBSCRIPTION_RETRY_DELAYS_MS.length
                 ? `${reason} Publisher not ready; attempt ${attempt + 1} in ${delayMs} ms.`
-                : `${reason} Publisher not ready; checking every ${SUBSCRIPTION_STEADY_RETRY_MS} ms until it publishes.`,
+                : this.controlLive
+                  ? `${reason} Publisher not ready; waiting for the room service to announce it, with a check at most every ${SUBSCRIPTION_BACKSTOP_RETRY_MS / 1_000} s.`
+                  : `${reason} Publisher not ready; checking every ${SUBSCRIPTION_STEADY_RETRY_MS} ms until it publishes.`,
               { subject: participantId },
             );
           }
@@ -1167,6 +1267,65 @@ export class RoomSession {
       this.subscriptionRetries.set(participantId, { ...retry, nextAttemptAt: now });
     }
     void this.reconcileSubscriptions();
+  }
+
+  /**
+   * FR7 over the control channel: the room service says the relay accepted a
+   * participant's publication. Ask the relay for that track now instead of at
+   * the next periodic check. The announcement is a prompt and nothing more —
+   * only an accepted SUBSCRIBE makes a track subscribed.
+   */
+  private onPublicationAnnounced(participantId: string): void {
+    if (participantId === this.options.session.participantId) return;
+    // Before live there is nothing to subscribe with; going live asks for
+    // every wanted track anyway.
+    if (this.phase.name !== "live" || this.players.has(participantId)) return;
+
+    const now = this.now();
+    const lastCheckAt = this.lastAnnouncedCheckAt.get(participantId);
+    if (lastCheckAt !== undefined && now - lastCheckAt < PUBLICATION_ANNOUNCEMENT_MIN_INTERVAL_MS) {
+      return;
+    }
+    this.lastAnnouncedCheckAt.set(participantId, now);
+
+    if (!this.participantsById.has(participantId)) {
+      // The announcement outran the membership event. Refreshing reconciles,
+      // and a newly known participant is asked for straight away.
+      void this.refresh();
+      return;
+    }
+    if (this.subscriptionsOpening.has(participantId)) {
+      this.announcedWhileOpening.add(participantId);
+      return;
+    }
+    const retry = this.subscriptionRetries.get(participantId);
+    // A refusal for any other reason stays paused until the listener acts.
+    if (retry && !retry.publisherNotReady) return;
+    if (retry) {
+      this.subscriptionRetries.set(participantId, {
+        ...retry,
+        attempt: 0,
+        nextAttemptAt: now,
+        announced: true,
+      });
+    }
+    void this.reconcileSubscriptions();
+  }
+
+  /**
+   * With the control channel down nothing can announce a late start, so a
+   * check that had backed off is brought back inside the steady interval.
+   */
+  private tightenWaitingSubscriptions(): void {
+    const latest = this.now() + SUBSCRIPTION_STEADY_RETRY_MS;
+    let changed = false;
+    for (const [participantId, retry] of this.subscriptionRetries) {
+      if (!retry.publisherNotReady || retry.nextAttemptAt === null) continue;
+      if (retry.nextAttemptAt <= latest) continue;
+      this.subscriptionRetries.set(participantId, { ...retry, nextAttemptAt: latest });
+      changed = true;
+    }
+    if (changed) this.scheduleSubscriptionRetry();
   }
 
   private scheduleSubscriptionRetry(): void {
@@ -1283,7 +1442,7 @@ export class RoomSession {
             intent,
             status: "waiting",
             detail:
-              "Not publishing audio yet. Their track is checked every few seconds and starts on its own.",
+              "Not publishing audio yet. Their track starts on its own when they start audio.",
           };
         }
         if (this.subscriptionsOpening.has(participant.id)) {
@@ -1464,6 +1623,7 @@ export class RoomSession {
         this.controlReconnectAttempt = 0;
         if (this.controlRetryTimer) clearTimeout(this.controlRetryTimer);
         this.controlRetryTimer = null;
+        this.controlLive = true;
         if (restored) {
           this.log.record("reconnect", "Control channel authenticated and restored.");
         }
@@ -1473,6 +1633,8 @@ export class RoomSession {
     socket.addEventListener("close", (event) => {
       if (this.closed || socket !== this.socket) return;
       this.socket = null;
+      this.controlLive = false;
+      this.tightenWaitingSubscriptions();
       const delayMs = Math.min(
         CONTROL_RETRY_MAX_MS,
         CONTROL_RETRY_BASE_MS * 2 ** this.controlReconnectAttempt,
@@ -1496,7 +1658,13 @@ export class RoomSession {
     switch (event.type) {
       case "snapshot":
         this.applyRoom(event.room);
-        void this.reconcileSubscriptions();
+        // A snapshot opens or restores the control channel. An announcement
+        // may have been missed while it was down, so ask again for every track
+        // still waiting on its publisher rather than at the backed-off check.
+        this.retryWaitingSubscriptionsNow();
+        break;
+      case "publication_started":
+        this.onPublicationAnnounced(event.participantId);
         break;
       case "participant_changed":
         if (event.state !== "connected") this.raise("participant_disconnected");
@@ -1565,8 +1733,11 @@ export class RoomSession {
     this.recordObjectRateMeasurements(this.transport.sessionStats());
     this.retryTimer = null;
     this.controlRetryTimer = null;
+    this.controlLive = false;
     this.subscriptionRetries.clear();
     this.subscriptionsOpening.clear();
+    this.announcedWhileOpening.clear();
+    this.lastAnnouncedCheckAt.clear();
     this.lastDriftEventAt.clear();
     this.uncorrectableDriftParticipants.clear();
     this.underrunWindow.reset();
@@ -1637,10 +1808,12 @@ export class RoomSession {
     let hasConcealedFrames = false;
     let hasComfortNoiseFrames = false;
     let hasTrimmedSilenceFrames = false;
+    let hasCatchUp = false;
     let cancelledDrops = 0;
     let concealedFrames = 0;
     let comfortNoiseFrames = 0;
     let trimmedSilenceFrames = 0;
+    let catchUpMs = 0;
     let lateDrops = 0;
     let playableObjects = 0;
 
@@ -1683,6 +1856,10 @@ export class RoomSession {
       if (entry.trimmedSilenceFrames.exposed) {
         hasTrimmedSilenceFrames = true;
         trimmedSilenceFrames += entry.trimmedSilenceFrames.value;
+      }
+      if (entry.catchUpMs.exposed) {
+        hasCatchUp = true;
+        catchUpMs += entry.catchUpMs.value;
       }
       if (entry.objects.exposed) playableObjects += entry.objects.value;
 
@@ -1778,6 +1955,7 @@ export class RoomSession {
       concealedFrames: aggregate(concealedFrames, hasConcealedFrames),
       comfortNoiseFrames: aggregate(comfortNoiseFrames, hasComfortNoiseFrames),
       trimmedSilenceFrames: aggregate(trimmedSilenceFrames, hasTrimmedSilenceFrames),
+      catchUpMs: aggregate(Math.round(catchUpMs), hasCatchUp),
       lastRoutingChangeMs:
         this.lastRoutingChangeMs === null
           ? notExposed("No routing change has occurred in this session.")

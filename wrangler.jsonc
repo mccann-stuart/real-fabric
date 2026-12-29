@@ -8,7 +8,9 @@
     "binding": "ASSETS",
     "directory": "./dist",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    // Built files go through the Worker so that a missing one is a 404, not
+    // the single-page fallback: see src/worker/assets.ts.
+    "run_worker_first": ["/api/*", "/assets/*", "/audio/*"]
   },
   "durable_objects": {
     "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
@@ -26,6 +28,11 @@
     // This one gates the *claim*, never the attempt: a configured endpoint is
     // connected to for real, and only a recorded trace flips this to true.
     "MOQT_TRANSPORT_VERIFIED": "true",
+    // The draft that recorded trace was taken on. Gate 1 is claimed only while
+    // this matches MOQT_DRAFT: the trace on file is from the draft-16 relay
+    // (10 September 2026), so nothing is claimed for draft 18 until a draft-18
+    // trace is recorded and this moves with it.
+    "MOQT_TRANSPORT_TRACE_DRAFT": "16",
     "MOQ_ROUTING_ENFORCEMENT": "cooperative",
     "MOQ_DISCOVERY": "unknown"
   },
@@ -42,6 +49,7 @@
         "MOQT_DRAFT": "18",
         "MOQ_RELAY_URL": "https://draft-18.cloudflare.mediaoverquic.com",
         "MOQT_TRANSPORT_VERIFIED": "true",
+        "MOQT_TRANSPORT_TRACE_DRAFT": "16",
         "MOQ_ROUTING_ENFORCEMENT": "cooperative",
         "MOQ_DISCOVERY": "unknown"
       }

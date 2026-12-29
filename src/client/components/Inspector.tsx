@@ -316,13 +316,7 @@ function Signal({
         {/* Gate 1 exit. Configured and attempted is not the same as traced. */}
         <div>
           <dt>Gate 1 trace</dt>
-          <dd>
-            {room.transport.traceVerified
-              ? "Recorded — a browser-to-relay trace has verified this endpoint"
-              : room.transport.availability === "available"
-                ? "Not recorded — transport is attempted live but not yet claimed as verified"
-                : "Not recorded — transport is blocked before a live attempt"}
-          </dd>
+          <dd>{describeGate1Trace(room.transport)}</dd>
         </div>
         <div>
           <dt>HTTP/3 reachability</dt>
@@ -448,6 +442,13 @@ function Objects({ metrics, degradation }: { metrics: SessionMetrics; degradatio
           label="Silence trimmed to catch up"
           budget="Reported · no gate"
           measurement={metrics.trimmedSilenceFrames}
+        />
+        {/* FR3: delay handed back during speech, by playing a track slightly fast. */}
+        <ComparisonRow
+          label="Delay recovered by faster playout"
+          budget="Reported · no gate"
+          measurement={metrics.catchUpMs}
+          unit="ms"
         />
       </ComparisonTable>
 
@@ -822,13 +823,34 @@ function describePhase(phase: SessionPhase): string {
   }
 }
 
-function describeDiscovery(mechanism: RoomSnapshot["transport"]["discovery"]): string {
+/**
+ * Gate 1 is claimed per draft. A trace taken on another draft's relay is named
+ * as exactly that, never as verification of the transport in use.
+ */
+export function describeGate1Trace(transport: RoomSnapshot["transport"]): string {
+  if (transport.traceVerified) {
+    return `Recorded on draft ${transport.draft} — a browser-to-relay trace has verified this endpoint`;
+  }
+  if (transport.traceDraft) {
+    return `Not recorded on draft ${transport.draft} — the trace on file was taken on draft ${transport.traceDraft}, so this transport is ${
+      transport.availability === "available" ? "attempted live but" : "blocked and"
+    } not claimed as verified`;
+  }
+  return transport.availability === "available"
+    ? "Not recorded — transport is attempted live but not yet claimed as verified"
+    : "Not recorded — transport is blocked before a live attempt";
+}
+
+export function describeDiscovery(mechanism: RoomSnapshot["transport"]["discovery"]): string {
   switch (mechanism) {
     case "subscribe_namespace":
-      return "SUBSCRIBE_NAMESPACE over MoQ";
+      // The relay accepts the request; a late publication start reaches this
+      // listener from the room service, and the Events tab says so each time.
+      return "SUBSCRIBE_NAMESPACE over MoQ; publication starts are also announced over the room control channel";
     case "control_channel":
       return "Room service control channel — not over MoQ";
     default:
-      return "Not determined; Gate 1 has not recorded the endpoint's capability";
+      // What the relay can do is unrecorded. What the room service does is not.
+      return "Not determined over MoQ: Gate 1 has not recorded the endpoint's capability. Publication starts are announced over the room control channel";
   }
 }

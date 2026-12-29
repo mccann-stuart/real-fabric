@@ -48,6 +48,31 @@ const MAXIMUM_PENDING_DECODE_TIMINGS = 256;
 export const MAXIMUM_PLAYOUT_BACKLOG_MS = MAXIMUM_BUFFER_MS;
 /** Frames kept at a skip: the newest ready one restarts playout, as a first frame would. */
 export const LIVE_EDGE_FRAMES = 1;
+/**
+ * Standing delay is handed back while someone is still talking, too: their
+ * track is played slightly fast until the queue is back to about one frame.
+ * Without this a listener who fell behind stays behind for as long as the
+ * speaker does not pause, and each further stall brings the hard skip closer.
+ *
+ * The queue this much above nothing is ordinary: one frame in hand, plus the
+ * drain timer's own jitter. Only the excess is recovered.
+ */
+export const CATCH_UP_TARGET_MS = AUDIO_FRAME_DURATION_MS * 1.5;
+/**
+ * The most a track is sped up. Three per cent hands back 30 ms for every
+ * second of speech, and stays inside the range the drift corrector already
+ * treats as correctable by resampling (§10.6 puts the audible limit at 5%).
+ */
+export const MAXIMUM_CATCH_UP_RATIO = 1.03;
+/** Excess delay at which the full rate applies; below it the rate tapers off. */
+export const CATCH_UP_FULL_RATE_EXCESS_MS = 60;
+/** Rate changes are stepped, so the worklet is told a handful of times, not every frame. */
+export const CATCH_UP_RATIO_STEP = 0.005;
+/** Catching up at or beyond this rate is reported; smaller trims are only counted. */
+export const CATCH_UP_REPORT_RATIO = 1.02;
+/** The mixing worklet clamps every ratio it is given to this range. */
+const MINIMUM_PLAYOUT_RATIO = 0.95;
+const MAXIMUM_PLAYOUT_RATIO = 1.05;
 export const DRIFT_RECOVERY_OBSERVATIONS = 50;
 
 export interface TrackPlayerCallbacks {
@@ -59,6 +84,8 @@ export interface TrackPlayerCallbacks {
   onConcealment?: (trackId: string, frames: number, kind: ConcealmentKind) => void;
   /** §10.5: the track fell behind live and stale audio was discarded to catch up. */
   onSkipToLive?: (trackId: string, frames: number) => void;
+  /** The track is behind live and is being played fast to recover `behindMs`. */
+  onCatchUp?: (trackId: string, behindMs: number) => void;
   onError?: (trackId: string, error: Error) => void;
 }
 
@@ -88,7 +115,13 @@ export class TrackPlayer {
    * coarsely to act on per frame.
    */
   private playoutFrontierAt = 0;
+  /** The rate the worklet consumes this track at: drift correction times catch-up. */
   private playoutRatio = 1;
+  private driftRatio = 1;
+  private catchUpRatio = 1;
+  /** Standing delay handed back by fast playout, in milliseconds of audio. */
+  private catchUpRecoveredMs = 0;
+  private catchUpReported = false;
   private silenceTrimmedFrames = 0;
   private decoderReleased = false;
   private lastPlayedSequence: number | null = null;
@@ -155,8 +188,8 @@ export class TrackPlayer {
     if (outputClock.exposed) this.drift.observe(decoded.metadata.mediaTimestamp, outputClock.value);
     const correction = this.drift.recordCorrection(now);
     if (correction) {
-      this.playoutRatio = correction.ratio;
-      this.mixer.setRatio(this.trackId, correction.ratio);
+      this.driftRatio = correction.ratio;
+      this.applyPlayoutRatio(now);
       this.callbacks.onDriftCorrection?.(correction);
     }
     const driftHealth = this.drift.health();
@@ -188,6 +221,7 @@ export class TrackPlayer {
   drain(now: number): void {
     this.skipToLiveIfBehind(now);
     let drainedCount = 0;
+    let played = false;
     while (drainedCount < MAXIMUM_DRAIN_FRAMES_PER_CALL) {
       if (
         this.decoder &&
@@ -205,8 +239,51 @@ export class TrackPlayer {
       this.lastPlayedSequence = next.metadata.sequence;
       this.decodeFrame(next.metadata, next.frame, now);
       this.notePlayout(now);
+      played = true;
     }
+    // Measured just after a release, where the queue is at the same point of
+    // its 20 ms cycle every time, or once it has emptied.
+    if (played || this.queuedPlayoutMs(now) === 0) this.catchUp(now);
     this.rebuildIfSettled(now);
+  }
+
+  /**
+   * FR3: latency stays bounded during speech as well as across pauses. The
+   * queue beyond the ordinary frame in hand is standing delay; it is played
+   * out slightly fast, tapering to the sender's own rate as it clears, so the
+   * listener is brought back to live without a cut.
+   */
+  private catchUp(now: number): void {
+    const excessMs = this.queuedPlayoutMs(now) - CATCH_UP_TARGET_MS;
+    const wanted =
+      excessMs <= 0
+        ? 0
+        : Math.min(1, excessMs / CATCH_UP_FULL_RATE_EXCESS_MS) * (MAXIMUM_CATCH_UP_RATIO - 1);
+    // Stepped down, never up: a sliver of excess is not worth a rate change.
+    const ratio = 1 + Math.floor(wanted / CATCH_UP_RATIO_STEP + 1e-9) * CATCH_UP_RATIO_STEP;
+    if (ratio !== this.catchUpRatio) {
+      this.catchUpRatio = ratio;
+      this.applyPlayoutRatio(now);
+    }
+    if (ratio >= CATCH_UP_REPORT_RATIO && !this.catchUpReported) {
+      this.catchUpReported = true;
+      this.callbacks.onCatchUp?.(this.trackId, Math.round(excessMs));
+    } else if (ratio === 1) {
+      this.catchUpReported = false;
+    }
+  }
+
+  /** Tells the worklet the rate, and re-times what is already queued to match. */
+  private applyPlayoutRatio(now: number): void {
+    const ratio = Math.min(
+      MAXIMUM_PLAYOUT_RATIO,
+      Math.max(MINIMUM_PLAYOUT_RATIO, this.driftRatio * this.catchUpRatio),
+    );
+    if (ratio === this.playoutRatio) return;
+    const queuedMs = this.queuedPlayoutMs(now);
+    if (queuedMs > 0) this.playoutFrontierAt = now + (queuedMs * this.playoutRatio) / ratio;
+    this.playoutRatio = ratio;
+    this.mixer.setRatio(this.trackId, ratio);
   }
 
   /**
@@ -254,6 +331,11 @@ export class TrackPlayer {
   private notePlayout(now: number): void {
     this.playoutFrontierAt =
       Math.max(now, this.playoutFrontierAt) + AUDIO_FRAME_DURATION_MS / this.playoutRatio;
+    // Played fast, a frame takes less than its own length: the difference is
+    // delay handed back.
+    if (this.catchUpRatio > 1) {
+      this.catchUpRecoveredMs += AUDIO_FRAME_DURATION_MS * (1 - 1 / this.catchUpRatio);
+    }
   }
 
   /** Empties this track's ring and disowns whatever is still inside the decoder. */
@@ -309,6 +391,9 @@ export class TrackPlayer {
 
     this.buffer.clear();
     this.flushPlayout();
+    this.driftRatio = 1;
+    this.catchUpRatio = 1;
+    this.catchUpReported = false;
     this.playoutRatio = 1;
     this.mixer.setRatio(this.trackId, 1);
     this.drift.reset();
@@ -383,6 +468,7 @@ export class TrackPlayer {
     concealedFrames: Measurement<number>;
     comfortNoiseFrames: Measurement<number>;
     trimmedSilenceFrames: Measurement<number>;
+    catchUpMs: Measurement<number>;
     depthMs: Measurement<number>;
     targetMs: Measurement<number>;
     skewPpm: Measurement<number>;
@@ -400,6 +486,7 @@ export class TrackPlayer {
       concealedFrames: measured(this.concealedFrames),
       comfortNoiseFrames: measured(this.comfortNoiseFrames),
       trimmedSilenceFrames: measured(this.silenceTrimmedFrames),
+      catchUpMs: measured(this.catchUpRecoveredMs),
       depthMs: measured(this.buffer.depthMs),
       targetMs: measured(this.buffer.targetMs),
       skewPpm: this.drift.skewPpm(),
@@ -472,6 +559,8 @@ export class TrackPlayer {
     });
     this.decoder = decoder;
     this.mixer.addTrack(this.trackId);
+    // A track the mixer has just been given starts at the sender's rate.
+    if (this.playoutRatio !== 1) this.mixer.setRatio(this.trackId, this.playoutRatio);
     return decoder;
   }
 

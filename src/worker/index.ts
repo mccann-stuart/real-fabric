@@ -5,7 +5,8 @@ import type {
   JoinRoomResponse,
   RoomSnapshot,
 } from "../shared/contracts";
-import { configFlag, configValue } from "./env";
+import { serveStaticAsset } from "./assets";
+import { configValue, recordedTransportTrace } from "./env";
 import { configuredRelayCredential, inspectRelayCredential } from "./relayCredential";
 import type { ParticipantCredential } from "./room";
 import { Room } from "./room";
@@ -90,7 +91,7 @@ async function route(request: Request, env: Env, correlationId: string): Promise
   }
 
   const match = url.pathname.match(
-    /^\/api\/rooms\/([A-Z0-9]{20})(?:\/(snapshot|join|leave|routing|events|ai|ai-pipeline|floor|ai-to-ai))?$/,
+    /^\/api\/rooms\/([A-Z0-9]{20})(?:\/(snapshot|join|leave|routing|publication|events|ai|ai-pipeline|floor|ai-to-ai))?$/,
   );
   if (match) {
     const code = match[1];
@@ -102,7 +103,15 @@ async function route(request: Request, env: Env, correlationId: string): Promise
 
   if (url.pathname.startsWith("/api/"))
     throw new HttpError(404, "not_found", "API route not found.");
-  return env.ASSETS.fetch(request);
+  return serveStaticAsset(request, env.ASSETS, (pathname) =>
+    console.warn(
+      JSON.stringify({
+        event: "static_asset_missing",
+        correlationId,
+        route: normalisedRoute(pathname).slice(0, 200),
+      }),
+    ),
+  );
 }
 
 async function handleHealth(request: Request, env: Env): Promise<Response> {
@@ -112,6 +121,7 @@ async function handleHealth(request: Request, env: Env): Promise<Response> {
   // `relayEndpoint` is what the pre-flight HTTP/3 probe aims at (§11.2), so
   // the probe tests the endpoint the room would really use.
   const relayCredential = inspectRelayCredential(env.MOQ_RELAY_TOKEN);
+  const trace = recordedTransportTrace(env);
   return json({
     ok: true,
     service: "real-fabric",
@@ -120,7 +130,9 @@ async function handleHealth(request: Request, env: Env): Promise<Response> {
     relayEndpointName: endpointName(configValue(env.MOQ_RELAY_URL)),
     relayCredentialConfigured: relayCredential.credential !== null,
     relayCredentialStatus: relayCredential.status,
-    transportVerified: configFlag(env.MOQT_TRANSPORT_VERIFIED),
+    // True only when the recorded trace was taken on the draft in `draft`.
+    transportVerified: trace.verified,
+    transportTraceDraft: trace.traceDraft,
     routingEnforcement:
       configValue(env.MOQ_ROUTING_ENFORCEMENT) === "enforced" ? "enforced" : "cooperative",
     discovery: configValue(env.MOQ_DISCOVERY),
@@ -207,6 +219,18 @@ async function handleRoomAction(
     const room = await stub.updateRouting(participantId, rejoinToken, aiId, hearsMe, iHearIt);
     logRoomEvent("routing_changed", correlationId, code, participantId);
     return json(room);
+  }
+
+  if (request.method === "POST" && action === "publication") {
+    const body = await readJsonObject(request);
+    const credential = readCredential(body);
+    // Control-plane discovery only: this carries the fact that a track exists,
+    // never audio. `announced` is false when the room service throttled it.
+    const announced = await stub.announcePublication(credential);
+    if (announced) {
+      logRoomEvent("publication_announced", correlationId, code, credential.participantId);
+    }
+    return json({ announced });
   }
 
   if (request.method === "POST" && action === "ai") {
