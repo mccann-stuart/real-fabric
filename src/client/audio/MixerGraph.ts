@@ -152,7 +152,7 @@ export class MixerGraph {
     return [...this.latest];
   }
 
-  /** Worst buffer depth across tracks, for the presenter strip and the ladder. */
+  /** Worst buffer depth across tracks, for the inspector and the ladder. */
   worstBufferMs(): Measurement<number> {
     if (!this.running) return notExposed("The mixing graph is not running.");
     if (this.latest.length === 0) {

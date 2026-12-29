@@ -14,7 +14,6 @@ describe("ParticipantCard component", () => {
     role: "ai",
     state: "connected",
     address: "ai/ada",
-    simulated: false,
     pipeline: "listening",
     joinedAt: 1000,
     reconnectUntil: null,
@@ -53,25 +52,23 @@ describe("ParticipantCard component", () => {
     );
 
     expect(html).toContain("Ada AI");
-    expect(html).toContain("Hold to ask Ada AI");
     expect(html).toContain('aria-label="Hears me (Ada AI)"');
-    expect(html).toContain('aria-pressed="false"');
+    expect(html).toContain('aria-label="I hear it (Ada AI)"');
+    expect(html).toContain("Cooperative — the AI unsubscribes on request");
+    // No client-driven AI turn control exists until an authenticated AI worker does.
+    expect(html).not.toContain("Hold to ask");
     expect(html).toContain('aria-label="Subscribed: The relay accepted this track subscription."');
   });
 
-  it("invokes onAddressDown and onAddressUp on keyboard Space/Enter events", () => {
-    const onAddressDown = vi.fn();
-    const onAddressUp = vi.fn();
-
+  it("reports the viewer's consent change for an AI with the other direction preserved", () => {
+    const onRouting = vi.fn();
     const props: ParticipantCardProps = {
       participant: mockAi,
       current: false,
       viewerId: "human-1",
       routing: mockRouting,
       partialContext: false,
-      onRouting: () => {},
-      onAddressDown,
-      onAddressUp,
+      onRouting,
     };
 
     let cardElement: React.ReactElement | null = null;
@@ -86,94 +83,53 @@ describe("ParticipantCard component", () => {
     );
 
     if (!cardElement) throw new Error("Card element was not rendered");
-    // Find ask-button in element tree
     const elementProps = (cardElement as React.ReactElement<{ children: unknown[] }>).props;
     const routingDiv = elementProps.children[4] as React.ReactElement<{ children: unknown[] }>;
-    const askButton = routingDiv.props.children[2] as React.ReactElement<{
-      className: string;
-      onKeyDown: (event: unknown) => void;
-      onKeyUp: (event: unknown) => void;
+    const hearsMe = routingDiv.props.children[0] as React.ReactElement<{
+      label: string;
+      checked: boolean;
+      onChange: (value: boolean) => void;
     }>;
 
-    expect(askButton.props.className).toBe("ask-button");
-
-    const preventDefault = vi.fn();
-
-    // KeyDown Space (first press)
-    askButton.props.onKeyDown({ key: " ", repeat: false, preventDefault });
-    expect(onAddressDown).toHaveBeenCalledWith("ai-1");
-    expect(preventDefault).toHaveBeenCalled();
-
-    // KeyDown Space (held repeat)
-    onAddressDown.mockClear();
-    askButton.props.onKeyDown({ key: " ", repeat: true, preventDefault });
-    expect(onAddressDown).not.toHaveBeenCalled();
-
-    // KeyUp Space
-    askButton.props.onKeyUp({ key: " ", preventDefault });
-    expect(onAddressUp).toHaveBeenCalledWith("ai-1");
-
-    // KeyDown Enter
-    onAddressDown.mockClear();
-    askButton.props.onKeyDown({ key: "Enter", repeat: false, preventDefault });
-    expect(onAddressDown).toHaveBeenCalledWith("ai-1");
-
-    // KeyUp Enter
-    askButton.props.onKeyUp({ key: "Enter", preventDefault });
-    expect(onAddressUp).toHaveBeenCalledWith("ai-1");
+    expect(hearsMe.props.label).toBe("Hears me");
+    expect(hearsMe.props.checked).toBe(true);
+    hearsMe.props.onChange(false);
+    expect(onRouting).toHaveBeenCalledExactlyOnceWith("ai-1", false, true);
   });
 
-  it("releases an active address exactly once on pointer cancellation or focus loss", () => {
-    const onAddressDown = vi.fn();
-    const onAddressUp = vi.fn();
-    const props: ParticipantCardProps = {
-      participant: mockAi,
-      current: false,
-      viewerId: "human-1",
-      routing: mockRouting,
-      partialContext: false,
-      onRouting: () => {},
-      onAddressDown,
-      onAddressUp,
+  it("renders a human card with a listening control and no AI routing controls", () => {
+    const human: Participant = {
+      id: "human-2",
+      displayName: "Grace",
+      role: "human",
+      state: "connected",
+      address: null,
+      pipeline: null,
+      joinedAt: 1000,
+      reconnectUntil: null,
+      wakeName: null,
+      lastActiveAt: 1000,
     };
-
-    let cardElement: React.ReactElement | null = null;
-    const RawParticipantCard = ParticipantCard.type as (
-      props: ParticipantCardProps,
-    ) => React.ReactElement;
-    renderToStaticMarkup(
-      React.createElement(() => {
-        cardElement = RawParticipantCard(props);
-        return cardElement;
+    const html = renderToStaticMarkup(
+      React.createElement(ParticipantCard, {
+        participant: human,
+        current: false,
+        viewerId: "human-1",
+        routing: [],
+        partialContext: false,
+        subscription: {
+          participantId: "human-2",
+          intent: true,
+          status: "subscribed",
+          detail: "The relay accepted this track subscription.",
+        },
+        onSubscription: () => {},
+        onRouting: () => {},
       }),
     );
 
-    if (!cardElement) throw new Error("Card element was not rendered");
-    const elementProps = (cardElement as React.ReactElement<{ children: unknown[] }>).props;
-    const routingDiv = elementProps.children[4] as React.ReactElement<{ children: unknown[] }>;
-    const askButton = routingDiv.props.children[2] as React.ReactElement<{
-      onBlur: () => void;
-      onPointerCancel: () => void;
-      onPointerDown: () => void;
-      onPointerLeave: () => void;
-      onPointerUp: () => void;
-    }>;
-
-    askButton.props.onBlur();
-    expect(onAddressUp).not.toHaveBeenCalled();
-
-    askButton.props.onPointerDown();
-    expect(onAddressDown).toHaveBeenCalledTimes(1);
-    askButton.props.onPointerCancel();
-    expect(onAddressUp).toHaveBeenCalledTimes(1);
-    askButton.props.onPointerUp();
-    expect(onAddressUp).toHaveBeenCalledTimes(1);
-
-    askButton.props.onPointerDown();
-    askButton.props.onBlur();
-    expect(onAddressDown).toHaveBeenCalledTimes(2);
-    expect(onAddressUp).toHaveBeenCalledTimes(2);
-    askButton.props.onPointerLeave();
-    expect(onAddressUp).toHaveBeenCalledTimes(2);
+    expect(html).toContain('aria-label="I hear them (Grace)"');
+    expect(html).not.toContain("Hears me");
+    expect(html).not.toContain("Simulated");
   });
 });

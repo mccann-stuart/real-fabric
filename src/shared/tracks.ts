@@ -3,8 +3,8 @@
  * relay or the room service.
  *
  * Specification §6.2 requires relay-visible names to be opaque: no display
- * names, no role. A human and an AI are indistinguishable here by design, which
- * is the layering argument the demo makes out loud.
+ * names, no role. A human and an AI are indistinguishable here by design: the
+ * transport carries tracks, and what speaks into one is an application concern.
  */
 
 export interface TrackAddress {
@@ -15,7 +15,7 @@ export interface TrackAddress {
 export type TrackKind = "audio" | "presence";
 
 export function roomNamespace(opaqueRoomId: string): string {
-  return `demo/${opaqueRoomId}`;
+  return `fabric/${opaqueRoomId}`;
 }
 
 export function participantNamespace(opaqueRoomId: string, participantId: string): string {

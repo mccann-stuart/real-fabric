@@ -10,11 +10,9 @@ import {
   type FloorReleaseResult,
   type FloorRequestResult,
   type FloorState,
-  MAX_SIMULATED_PARTICIPANTS,
   type MoqDraft,
   type Participant,
   PINNED_MOQT_DRAFT,
-  type PresenterConfiguration,
   REJOIN_WINDOW_MS,
   ROOM_LIFETIME_MS,
   type RoomEvent,
@@ -43,7 +41,7 @@ function endpointName(endpoint: string): string {
  * minutes, so recreating an out-of-date schema loses nothing worth keeping and
  * is preferable to serving a snapshot with missing columns.
  */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const CONTROL_AUTH_TIMEOUT_MS = 5_000;
 const CONTROL_AUTH_MESSAGE_MAX_LENGTH = 512;
@@ -62,7 +60,6 @@ interface ParticipantRow {
   joined_at: number;
   reconnect_until: number | null;
   rejoin_hash: string;
-  simulated: number;
   address: string | null;
   wake_name: string | null;
   pipeline: AiPipelineState | null;
@@ -91,9 +88,6 @@ interface MetaRow {
   floor_since: number | null;
   floor_turn_id: string | null;
   floor_turn_expires_at: number | null;
-  simulated_humans: number;
-  simulated_ais: number;
-  scripted_responses: number;
 }
 
 interface SocketAttachment {
@@ -108,9 +102,9 @@ export interface RoomJoinResult {
 }
 
 /**
- * Presenter and routing operations are authorised by the caller's own
- * participant credential, so the room service never acts on an unauthenticated
- * request to add an AI, move the floor or reshape the simulation.
+ * Owner and routing operations are authorised by the caller's own participant
+ * credential, so the room service never acts on an unauthenticated request to
+ * add an AI or move the floor.
  */
 export interface ParticipantCredential {
   participantId: string;
@@ -167,9 +161,8 @@ export class Room extends DurableObject<Env> {
         `INSERT INTO room_meta (
            singleton, code, created_at, expires_at, empty_since,
            ai_to_ai_enabled, ai_to_ai_turns, ai_to_ai_capped_at,
-           floor_holder, floor_since, floor_turn_id, floor_turn_expires_at,
-           simulated_humans, simulated_ais, scripted_responses
-         ) VALUES (1, ?, ?, ?, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL, 0, 0, 0)`,
+           floor_holder, floor_since, floor_turn_id, floor_turn_expires_at
+         ) VALUES (1, ?, ?, ?, NULL, 0, 0, NULL, NULL, NULL, NULL, NULL)`,
         code,
         now,
         now + ROOM_LIFETIME_MS,
@@ -198,8 +191,8 @@ export class Room extends DurableObject<Env> {
     this.ctx.storage.sql.exec(
       `INSERT INTO participants (
          id, display_name, role, state, joined_at, reconnect_until, rejoin_hash,
-         simulated, address, wake_name, pipeline
-       ) VALUES (?, ?, 'human', 'connected', ?, NULL, ?, 0, NULL, NULL, NULL)`,
+         address, wake_name, pipeline
+       ) VALUES (?, ?, 'human', 'connected', ?, NULL, ?, NULL, NULL, NULL)`,
       participantId,
       displayName,
       now,
@@ -228,17 +221,9 @@ export class Room extends DurableObject<Env> {
   async addAi(
     credential: ParticipantCredential,
     displayName: string,
-    options: { address?: string; wakeName?: string; simulated?: boolean } = {},
+    options: { address?: string; wakeName?: string } = {},
   ): Promise<RoomSnapshot> {
-    await this.assertPresenter(credential);
-    return this.addAiInternal(credential.participantId, displayName, options);
-  }
-
-  private async addAiInternal(
-    viewerId: string | undefined,
-    displayName: string,
-    options: { address?: string; wakeName?: string; simulated?: boolean } = {},
-  ): Promise<RoomSnapshot> {
+    await this.assertOwner(credential);
     this.assertActive();
     const now = Date.now();
     const aiId = crypto.randomUUID();
@@ -246,13 +231,12 @@ export class Room extends DurableObject<Env> {
     this.ctx.storage.sql.exec(
       `INSERT INTO participants (
          id, display_name, role, state, joined_at, reconnect_until, rejoin_hash,
-         simulated, address, wake_name, pipeline
-       ) VALUES (?, ?, 'ai', 'connected', ?, NULL, ?, ?, ?, ?, 'listening')`,
+         address, wake_name, pipeline
+       ) VALUES (?, ?, 'ai', 'connected', ?, NULL, ?, ?, ?, 'listening')`,
       aiId,
       displayName,
       now,
       await sha256(randomToken()),
-      options.simulated ? 1 : 0,
       address,
       options.wakeName ?? displayName,
     );
@@ -264,12 +248,23 @@ export class Room extends DurableObject<Env> {
       state: "connected",
       at: now,
     });
-    return this.snapshot(viewerId);
+    return this.snapshot(credential.participantId);
   }
 
   async removeAi(credential: ParticipantCredential, aiId: string): Promise<RoomSnapshot> {
-    await this.assertPresenter(credential);
-    return this.removeAiInternal(credential.participantId, aiId);
+    await this.assertOwner(credential);
+    this.assertActive();
+    this.assertAiParticipant(aiId);
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      "UPDATE participants SET state = 'left', pipeline = 'unavailable', reconnect_until = NULL WHERE id = ? AND role = 'ai'",
+      aiId,
+    );
+    this.ctx.storage.sql.exec("DELETE FROM routing WHERE ai_id = ?", aiId);
+    this.releaseFloorInternal(aiId, now);
+    await this.rescheduleAlarm();
+    this.broadcast({ type: "participant_changed", participantId: aiId, state: "left", at: now });
+    return this.snapshot(credential.participantId);
   }
 
   private assertAiParticipant(aiId: string): ParticipantRow {
@@ -293,24 +288,6 @@ export class Room extends DurableObject<Env> {
     if (this.assertAiParticipant(aiId).state !== "connected") {
       throw roomError(409, "ai_unavailable", "The AI must be connected to hold the floor.");
     }
-  }
-
-  private async removeAiInternal(
-    viewerId: string | undefined,
-    aiId: string,
-  ): Promise<RoomSnapshot> {
-    this.assertActive();
-    this.assertAiParticipant(aiId);
-    const now = Date.now();
-    this.ctx.storage.sql.exec(
-      "UPDATE participants SET state = 'left', pipeline = 'unavailable', reconnect_until = NULL WHERE id = ? AND role = 'ai'",
-      aiId,
-    );
-    this.ctx.storage.sql.exec("DELETE FROM routing WHERE ai_id = ?", aiId);
-    this.releaseFloorInternal(aiId, now);
-    await this.rescheduleAlarm();
-    this.broadcast({ type: "participant_changed", participantId: aiId, state: "left", at: now });
-    return this.snapshot(viewerId);
   }
 
   async getSnapshot(credential?: ParticipantCredential): Promise<RoomSnapshot | null> {
@@ -378,7 +355,7 @@ export class Room extends DurableObject<Env> {
     aiId: string,
     pipeline: AiPipelineState,
   ): Promise<RoomSnapshot> {
-    await this.assertPresenter(credential);
+    await this.assertOwner(credential);
     this.assertActive();
     this.assertAiParticipant(aiId);
     const now = Date.now();
@@ -396,7 +373,7 @@ export class Room extends DurableObject<Env> {
    * publishing. A second addressed AI queues and shows Thinking.
    */
   async requestFloor(credential: ParticipantCredential, aiId: string): Promise<FloorRequestResult> {
-    await this.assertPresenter(credential);
+    await this.assertOwner(credential);
     this.assertActive();
     this.assertConnectedFloorAi(aiId);
     const now = Date.now();
@@ -456,7 +433,7 @@ export class Room extends DurableObject<Env> {
     aiId: string,
     turnId: string,
   ): Promise<FloorReleaseResult> {
-    await this.assertPresenter(credential);
+    await this.assertOwner(credential);
     this.assertActive();
     this.assertConnectedFloorAi(aiId);
     const now = Date.now();
@@ -483,7 +460,7 @@ export class Room extends DurableObject<Env> {
   }
 
   async cancelFloorRequest(credential: ParticipantCredential, aiId: string): Promise<RoomSnapshot> {
-    await this.assertPresenter(credential);
+    await this.assertOwner(credential);
     this.assertActive();
     this.assertConnectedFloorAi(aiId);
     const meta = this.meta();
@@ -500,9 +477,9 @@ export class Room extends DurableObject<Env> {
     return this.snapshot(credential.participantId);
   }
 
-  /** FR4: enabling AI-to-AI is a presenter action, and it is capped. */
+  /** FR4: enabling AI-to-AI is a room-owner action, and it is capped. */
   async setAiToAi(credential: ParticipantCredential, enabled: boolean): Promise<RoomSnapshot> {
-    await this.assertPresenter(credential);
+    await this.assertOwner(credential);
     this.assertActive();
     const now = Date.now();
     this.ctx.storage.sql.exec(
@@ -520,11 +497,11 @@ export class Room extends DurableObject<Env> {
   async recordAiToAiTurn(
     credential: ParticipantCredential,
   ): Promise<{ allowed: boolean; room: RoomSnapshot }> {
-    await this.assertPresenter(credential);
+    await this.assertOwner(credential);
     this.assertActive();
     const meta = this.meta();
     if (!meta) return { allowed: false, room: this.snapshot(credential.participantId) };
-    // Off by default (H10): a turn is only ever allowed after a presenter action.
+    // Off by default (H10): a turn is only ever allowed after a room-owner action.
     if (meta.ai_to_ai_enabled !== 1)
       return { allowed: false, room: this.snapshot(credential.participantId) };
     const now = Date.now();
@@ -543,34 +520,11 @@ export class Room extends DurableObject<Env> {
 
   /** A human turn breaks the AI-to-AI chain, so the cap counts consecutive turns only. */
   async resetAiToAiTurns(credential: ParticipantCredential): Promise<void> {
-    await this.assertPresenter(credential);
+    await this.assertOwner(credential);
     if (!this.meta()) return;
     this.ctx.storage.sql.exec(
       "UPDATE room_meta SET ai_to_ai_turns = 0, ai_to_ai_capped_at = NULL WHERE singleton = 1",
     );
-  }
-
-  /**
-   * H11: presenter simulation is a configurable count of unmistakably labelled
-   * participants, reconciled against whatever is already present.
-   */
-  async configurePresenter(
-    credential: ParticipantCredential,
-    configuration: PresenterConfiguration,
-  ): Promise<RoomSnapshot> {
-    await this.assertPresenter(credential);
-    this.assertActive();
-    const humans = clampSimulated(configuration.simulatedHumans);
-    const ais = clampSimulated(configuration.simulatedAis);
-    this.ctx.storage.sql.exec(
-      "UPDATE room_meta SET simulated_humans = ?, simulated_ais = ?, scripted_responses = ? WHERE singleton = 1",
-      humans,
-      ais,
-      configuration.scriptedResponses ? 1 : 0,
-    );
-    await this.reconcileSimulated("human", humans, credential.participantId);
-    await this.reconcileSimulated("ai", ais, credential.participantId);
-    return this.snapshot(credential.participantId);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -740,9 +694,12 @@ export class Room extends DurableObject<Env> {
       sql.exec<{ version: number }>("SELECT version FROM schema_meta LIMIT 1").toArray()[0]
         ?.version ?? 0;
     if (current === SCHEMA_VERSION) return;
-    if (current === 4) {
-      // An index-only upgrade preserves active membership, routing and floor leases.
-      sql.exec("CREATE INDEX IF NOT EXISTS idx_routing_ai_hears ON routing(ai_id, hears_me)");
+    if (current === 4 || current === 5) {
+      // An in-place upgrade preserves active membership, routing and floor leases.
+      if (current === 4) {
+        sql.exec("CREATE INDEX IF NOT EXISTS idx_routing_ai_hears ON routing(ai_id, hears_me)");
+      }
+      this.retireSimulatedParticipants();
       sql.exec("UPDATE schema_meta SET version = ?", SCHEMA_VERSION);
       return;
     }
@@ -765,10 +722,7 @@ export class Room extends DurableObject<Env> {
         floor_holder TEXT,
         floor_since INTEGER,
         floor_turn_id TEXT,
-        floor_turn_expires_at INTEGER,
-        simulated_humans INTEGER NOT NULL DEFAULT 0,
-        simulated_ais INTEGER NOT NULL DEFAULT 0,
-        scripted_responses INTEGER NOT NULL DEFAULT 0
+        floor_turn_expires_at INTEGER
       );
       CREATE TABLE participants (
         id TEXT PRIMARY KEY,
@@ -778,7 +732,6 @@ export class Room extends DurableObject<Env> {
         joined_at INTEGER NOT NULL,
         reconnect_until INTEGER,
         rejoin_hash TEXT NOT NULL UNIQUE,
-        simulated INTEGER NOT NULL DEFAULT 0,
         address TEXT,
         wake_name TEXT,
         pipeline TEXT CHECK (
@@ -802,6 +755,27 @@ export class Room extends DurableObject<Env> {
     `);
     sql.exec("DELETE FROM schema_meta");
     sql.exec("INSERT INTO schema_meta (version) VALUES (?)", SCHEMA_VERSION);
+  }
+
+  /**
+   * Version 6 removed presenter simulation. A room created before that upgrade
+   * may still hold simulated rows; they are retired together with their routing
+   * and any floor lease, so no participant without a real publisher survives.
+   * The legacy `simulated`, `simulated_humans`, `simulated_ais` and
+   * `scripted_responses` columns stay in such a room until its hard stop:
+   * nothing reads them, and every insert relies on their defaults.
+   */
+  private retireSimulatedParticipants(): void {
+    const sql = this.ctx.storage.sql;
+    const simulated = "SELECT id FROM participants WHERE simulated = 1";
+    sql.exec(`DELETE FROM floor_queue WHERE ai_id IN (${simulated})`);
+    sql.exec(
+      `UPDATE room_meta SET floor_holder = NULL, floor_since = NULL,
+       floor_turn_id = NULL, floor_turn_expires_at = NULL
+       WHERE floor_holder IN (${simulated})`,
+    );
+    sql.exec(`DELETE FROM routing WHERE human_id IN (${simulated}) OR ai_id IN (${simulated})`);
+    sql.exec("DELETE FROM participants WHERE simulated = 1");
   }
 
   private async reclaim(
@@ -934,165 +908,6 @@ export class Room extends DurableObject<Env> {
     return nextTurnId;
   }
 
-  private async reconcileSimulated(
-    role: "human" | "ai",
-    target: number,
-    viewerId?: string,
-  ): Promise<void> {
-    const existing = this.ctx.storage.sql
-      .exec<ParticipantRow>(
-        "SELECT * FROM participants WHERE simulated = 1 AND role = ? AND state != 'left' ORDER BY joined_at",
-        role,
-      )
-      .toArray();
-
-    const countToAdd = target - existing.length;
-
-    if (countToAdd > 0) {
-      const now = Date.now();
-      if (role === "human") {
-        const added = await Promise.all(
-          Array.from({ length: countToAdd }, (_, i) => {
-            const index = existing.length + i;
-            const name = simulatedName("human", index);
-            const id = crypto.randomUUID();
-            return sha256(randomToken()).then((hash) => ({ id, name, hash }));
-          }),
-        );
-
-        // Batch 24 human rows (four parameters each) below SQLite's 100-parameter limit.
-        const CHUNK_SIZE = 24;
-        for (let i = 0; i < added.length; i += CHUNK_SIZE) {
-          const chunk = added.slice(i, i + CHUNK_SIZE);
-          const valuePlaceholders: string[] = [];
-          const params: SqlStorageValue[] = [];
-          for (const item of chunk) {
-            valuePlaceholders.push("(?, ?, 'human', 'connected', ?, NULL, ?, 1, NULL, NULL, NULL)");
-            params.push(item.id, item.name, now, item.hash);
-          }
-          this.ctx.storage.sql.exec(
-            `INSERT INTO participants (
-               id, display_name, role, state, joined_at, reconnect_until, rejoin_hash,
-               simulated, address, wake_name, pipeline
-             ) VALUES ${valuePlaceholders.join(", ")}`,
-            ...params,
-          );
-
-          // Performance optimization (⚡ Bolt): Set-based SQL CROSS JOIN query inserts routing pairs
-          // directly inside SQLite rather than constructing JS object arrays and executing 20+ queries.
-          const humanPlaceholders = chunk.map(() => "?").join(", ");
-          this.ctx.storage.sql.exec(
-            `INSERT INTO routing (human_id, ai_id, hears_me, i_hear_it, updated_at)
-             SELECT p.id, a.id, 0, 1, ?
-             FROM participants p
-             JOIN participants a ON a.role = 'ai' AND a.state != 'left'
-             WHERE p.id IN (${humanPlaceholders})
-             ON CONFLICT(human_id, ai_id) DO NOTHING`,
-            now,
-            ...chunk.map((item) => item.id),
-          );
-        }
-
-        for (const item of added) {
-          this.broadcast({
-            type: "participant_changed",
-            participantId: item.id,
-            state: "connected",
-            at: now,
-          });
-        }
-      } else {
-        const added = await Promise.all(
-          Array.from({ length: countToAdd }, (_, i) => {
-            const index = existing.length + i;
-            const name = simulatedName("ai", index);
-            const aiId = crypto.randomUUID();
-            const address = `ai/${slug(name)}`;
-            const wakeName = name;
-            return sha256(randomToken()).then((hash) => ({
-              id: aiId,
-              name,
-              hash,
-              address,
-              wakeName,
-            }));
-          }),
-        );
-
-        // Batch 16 AI rows (six parameters each) below SQLite's 100-parameter limit.
-        const CHUNK_SIZE = 16;
-        for (let i = 0; i < added.length; i += CHUNK_SIZE) {
-          const chunk = added.slice(i, i + CHUNK_SIZE);
-          const valuePlaceholders: string[] = [];
-          const params: SqlStorageValue[] = [];
-          for (const item of chunk) {
-            valuePlaceholders.push("(?, ?, 'ai', 'connected', ?, NULL, ?, 1, ?, ?, 'listening')");
-            params.push(item.id, item.name, now, item.hash, item.address, item.wakeName);
-          }
-          this.ctx.storage.sql.exec(
-            `INSERT INTO participants (
-               id, display_name, role, state, joined_at, reconnect_until, rejoin_hash,
-               simulated, address, wake_name, pipeline
-             ) VALUES ${valuePlaceholders.join(", ")}`,
-            ...params,
-          );
-
-          // Performance optimization (⚡ Bolt): Set-based SQL CROSS JOIN query inserts routing pairs
-          // directly inside SQLite rather than constructing JS object arrays and executing 20+ queries.
-          const aiPlaceholders = chunk.map(() => "?").join(", ");
-          this.ctx.storage.sql.exec(
-            `INSERT INTO routing (human_id, ai_id, hears_me, i_hear_it, updated_at)
-             SELECT h.id, a.id, 0, 1, ?
-             FROM participants h
-             JOIN participants a ON a.id IN (${aiPlaceholders})
-             WHERE h.role = 'human' AND h.state != 'left'
-             ON CONFLICT(human_id, ai_id) DO NOTHING`,
-            now,
-            ...chunk.map((item) => item.id),
-          );
-        }
-
-        for (const item of added) {
-          this.broadcast({
-            type: "participant_changed",
-            participantId: item.id,
-            state: "connected",
-            at: now,
-          });
-        }
-      }
-    }
-
-    const surplus = existing.slice(target);
-    if (surplus.length > 0) {
-      if (role === "human") {
-        const now = Date.now();
-        const surplusIds = surplus.map((p) => p.id);
-        const placeholders = surplusIds.map(() => "?").join(", ");
-        this.ctx.storage.sql.exec(
-          `UPDATE participants SET state = 'left', reconnect_until = NULL WHERE id IN (${placeholders})`,
-          ...surplusIds,
-        );
-        this.ctx.storage.sql.exec(
-          `DELETE FROM routing WHERE human_id IN (${placeholders})`,
-          ...surplusIds,
-        );
-        for (const id of surplusIds) {
-          this.broadcast({
-            type: "participant_changed",
-            participantId: id,
-            state: "left",
-            at: now,
-          });
-        }
-      } else {
-        for (const item of surplus) {
-          await this.removeAiInternal(viewerId, item.id);
-        }
-      }
-    }
-  }
-
   private meta(): MetaRow | undefined {
     try {
       const version = this.ctx.storage.sql
@@ -1138,13 +953,13 @@ export class Room extends DurableObject<Env> {
     return row;
   }
 
-  private async assertPresenter(credential: ParticipantCredential): Promise<ParticipantRow> {
+  private async assertOwner(credential: ParticipantCredential): Promise<ParticipantRow> {
     const row = await this.assertHuman(credential);
     const meta = this.meta();
     // Security (SEC-02 / CWE-862): Enforce fail-closed authorization. If owner_id is null
-    // or does not match the caller, reject with 403 presenter_only.
+    // or does not match the caller, reject with 403 owner_only.
     if (!meta || meta.owner_id !== row.id) {
-      throw roomError(403, "presenter_only", "Only the room presenter can perform this action.");
+      throw roomError(403, "owner_only", "Only the room owner can perform this action.");
     }
     return row;
   }
@@ -1256,11 +1071,6 @@ export class Room extends DurableObject<Env> {
         heldSince: floorHolder ? meta.floor_since : null,
         queue: this.floorQueue(),
       } satisfies FloorState,
-      presenter: {
-        simulatedHumans: meta.simulated_humans,
-        simulatedAis: meta.simulated_ais,
-        scriptedResponses: meta.scripted_responses === 1,
-      } satisfies PresenterConfiguration,
       composition: evaluateComposition(participants),
     };
   }
@@ -1425,7 +1235,6 @@ function toParticipant(row: ParticipantRow): Participant {
     state: row.state,
     joinedAt: row.joined_at,
     reconnectUntil: row.reconnect_until,
-    simulated: row.simulated === 1,
     address: row.address,
     wakeName: row.wake_name,
     pipeline: row.pipeline,
@@ -1444,39 +1253,6 @@ function toRouting(row: RoutingRow, enforcement: RoutingEnforcement): RoutingPre
     enforcement,
     updatedAt: row.updated_at,
   };
-}
-
-const SIMULATED_HUMAN_NAMES = [
-  "Grace",
-  "Linus",
-  "Radia",
-  "Vint",
-  "Katherine",
-  "Barbara",
-  "Alan",
-  "Jean",
-];
-const SIMULATED_AI_NAMES = ["Atlas", "Sage", "Pilot", "Ember", "Quill", "Nomad"];
-
-function simulatedName(role: "human" | "ai", index: number): string {
-  const pool = role === "ai" ? SIMULATED_AI_NAMES : SIMULATED_HUMAN_NAMES;
-  const base = pool[index % pool.length] ?? `${role === "ai" ? "AI" : "Guest"}`;
-  const cycle = Math.floor(index / pool.length);
-  const name = cycle === 0 ? base : `${base} ${cycle + 1}`;
-  // H11 and AGENTS.md: simulation must be unmistakable, including in the name.
-  return `${name} (simulated)`;
-}
-
-function slug(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
-}
-
-function clampSimulated(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  return Math.min(MAX_SIMULATED_PARTICIPANTS, Math.max(0, Math.trunc(value)));
 }
 
 function randomToken(): string {

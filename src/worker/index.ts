@@ -5,7 +5,6 @@ import type {
   JoinRoomResponse,
   RoomSnapshot,
 } from "../shared/contracts";
-import { MAX_SIMULATED_PARTICIPANTS } from "../shared/contracts";
 import { configFlag, configValue } from "./env";
 import { configuredRelayCredential, inspectRelayCredential } from "./relayCredential";
 import type { ParticipantCredential } from "./room";
@@ -18,7 +17,6 @@ import {
   readJsonObject,
   requiredBoolean,
   requiredEnum,
-  requiredInteger,
   requiredString,
   sanitizeCorrelationId,
 } from "./validation";
@@ -92,7 +90,7 @@ async function route(request: Request, env: Env, correlationId: string): Promise
   }
 
   const match = url.pathname.match(
-    /^\/api\/rooms\/([A-Z0-9]{20})(?:\/(snapshot|join|leave|routing|events|ai|ai-pipeline|floor|ai-to-ai|presenter|active))?$/,
+    /^\/api\/rooms\/([A-Z0-9]{20})(?:\/(snapshot|join|leave|routing|events|ai|ai-pipeline|floor|ai-to-ai))?$/,
   );
   if (match) {
     const code = match[1];
@@ -217,11 +215,9 @@ async function handleRoomAction(
     const displayName = requiredString(body, "displayName", 80);
     const address = optionalString(body, "address", 80);
     const wakeName = optionalString(body, "wakeName", 80);
-    const simulated = requiredBoolean(body, "simulated");
     const room = await stub.addAi(credential, displayName, {
       ...(address !== undefined ? { address } : {}),
       ...(wakeName !== undefined ? { wakeName } : {}),
-      simulated,
     });
     logRoomEvent("ai_added", correlationId, code, credential.participantId);
     return json(room, 201);
@@ -287,18 +283,6 @@ async function handleRoomAction(
     }
     const room = await stub.setAiToAi(credential, operation === "enable");
     logRoomEvent("ai_to_ai_changed", correlationId, code, credential.participantId);
-    return json(room);
-  }
-
-  if (request.method === "POST" && action === "presenter") {
-    const body = await readJsonObject(request);
-    const credential = readCredential(body);
-    const room = await stub.configurePresenter(credential, {
-      simulatedHumans: requiredInteger(body, "simulatedHumans", 0, MAX_SIMULATED_PARTICIPANTS),
-      simulatedAis: requiredInteger(body, "simulatedAis", 0, MAX_SIMULATED_PARTICIPANTS),
-      scriptedResponses: requiredBoolean(body, "scriptedResponses"),
-    });
-    logRoomEvent("presenter_configured", correlationId, code, credential.participantId);
     return json(room);
   }
 

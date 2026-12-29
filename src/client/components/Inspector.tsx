@@ -1,9 +1,5 @@
 import { type KeyboardEvent, type ReactNode, useEffect, useState } from "react";
-import {
-  BARGE_IN_BUDGET_MS,
-  ROUTING_CHANGE_BUDGET_MS,
-  type RoomSnapshot,
-} from "../../shared/contracts";
+import { ROUTING_CHANGE_BUDGET_MS, type RoomSnapshot } from "../../shared/contracts";
 import { LATENCY_STAGES, LATENCY_TARGETS, TOTAL_BUDGET_MS } from "../../shared/latency";
 import { type Measurement, measured, notExposed } from "../../shared/measurement";
 import { MAXIMUM_BUFFER_MS } from "../audio/AdaptiveJitterBuffer";
@@ -38,6 +34,8 @@ export interface InspectorProps {
   network: ProbeResult;
   open: boolean;
   onClose: () => void;
+  /** FR6: downloads the sanitised session report. Absent where no session exists. */
+  onExport?: (() => void) | undefined;
 }
 
 type Tab = "signal" | "graph" | "objects" | "latency" | "events";
@@ -69,6 +67,7 @@ export function Inspector({
   network,
   open,
   onClose,
+  onExport,
 }: InspectorProps) {
   const [tab, setTab] = useState<Tab>("signal");
 
@@ -207,7 +206,7 @@ export function Inspector({
         ) : null}
         {tab === "objects" ? <Objects metrics={metrics} degradation={degradation} /> : null}
         {tab === "latency" ? <Latency metrics={metrics} /> : null}
-        {tab === "events" ? <Events events={events} /> : null}
+        {tab === "events" ? <Events events={events} onExport={onExport} /> : null}
       </div>
     </aside>
   );
@@ -444,6 +443,12 @@ function Objects({ metrics, degradation }: { metrics: SessionMetrics; degradatio
           budget="Reported · no gate"
           measurement={metrics.comfortNoiseFrames}
         />
+        {/* FR3: delay handed back at a pause is counted, like every other frame not played. */}
+        <ComparisonRow
+          label="Silence trimmed to catch up"
+          budget="Reported · no gate"
+          measurement={metrics.trimmedSilenceFrames}
+        />
       </ComparisonTable>
 
       <ComparisonTable caption="Client capacity">
@@ -640,14 +645,6 @@ function Latency({ metrics }: { metrics: SessionMetrics }) {
           unit="ms"
         />
         <ComparisonRow
-          label="Last barge-in"
-          budget={`≤${BARGE_IN_BUDGET_MS} ms`}
-          measurement={metrics.lastBargeInMs}
-          format={(value) => String(Math.round(value))}
-          unit="ms"
-          withinBudget={(value) => value <= BARGE_IN_BUDGET_MS}
-        />
-        <ComparisonRow
           label="Last routing change"
           budget={`≤${ROUTING_CHANGE_BUDGET_MS} ms`}
           measurement={metrics.lastRoutingChangeMs}
@@ -767,20 +764,37 @@ function measuredStage(
   }
 }
 
-function Events({ events }: { events: readonly SessionEvent[] }) {
+/** The retained session events, with the sanitised telemetry export (FR6). */
+export function Events({
+  events,
+  onExport,
+}: {
+  events: readonly SessionEvent[];
+  onExport?: (() => void) | undefined;
+}) {
   return (
     <section className="event-stream">
       <div className="section-heading">
         <h3>Event stream</h3>
         <span>{events.length} retained</span>
       </div>
+      {onExport ? (
+        <button
+          className="event-stream__export"
+          type="button"
+          aria-label="Export sanitised session telemetry JSON"
+          title="Export sanitised session telemetry JSON"
+          onClick={onExport}
+        >
+          Export sanitised JSON
+        </button>
+      ) : null}
       <ol>
         {events.map((event) => (
-          <li key={event.id} className={event.simulated ? "event--simulated" : ""}>
+          <li key={event.id}>
             <time>{new Date(event.at).toLocaleTimeString("en-GB", { hour12: false })}</time>
             <b>[{event.kind}]</b>
             <span>{event.detail}</span>
-            {event.simulated ? <em>simulated</em> : null}
           </li>
         ))}
         {events.length === 0 ? <li className="empty">No events recorded yet.</li> : null}

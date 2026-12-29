@@ -32,6 +32,7 @@ export class AdaptiveJitterBuffer<T> {
   nominalMs = NOMINAL_BUFFER_MS;
   targetMs = NOMINAL_BUFFER_MS;
   lateDrops = 0;
+  /** Drain ticks on which a live stream had nothing left to release. */
   underruns = 0;
   /** H6: objects discarded because their group was cancelled. */
   cancelledDrops = 0;
@@ -127,10 +128,12 @@ export class AdaptiveJitterBuffer<T> {
     // re-indexing overhead on 50Hz audio frame playback.
     const activeCount = this.frames.length - this.headIndex;
     if (activeCount === 0) {
-      this.underruns += 1;
-      if (this.underruns % 8 === 0) {
-        this.jitterMs += AUDIO_FRAME_DURATION_MS / 2;
-        this.retarget();
+      // Empty while frames are still arriving means playout ran dry: the target
+      // is too tight for this path. Empty long after the last arrival is
+      // silence or an outage, which no permitted depth would have covered, so
+      // an idle track must not ratchet up the delay of its next utterance.
+      if (this.lastArrivalAt !== null && now - this.lastArrivalAt <= this.maximumMs) {
+        this.noteUnderrun();
       }
       return undefined;
     }
@@ -154,12 +157,9 @@ export class AdaptiveJitterBuffer<T> {
     }
 
     if (relativeIndex < 0) {
-      this.underruns += 1;
-      // A run of underruns means the target is too tight for this path.
-      if (this.underruns % 8 === 0) {
-        this.jitterMs += AUDIO_FRAME_DURATION_MS / 2;
-        this.retarget();
-      }
+      // Frames are buffered and still maturing. That is the buffer doing its
+      // job, not an underrun: every drain ends on this answer, so counting it
+      // would raise the target on a perfectly healthy stream.
       return undefined;
     }
 
@@ -180,6 +180,49 @@ export class AdaptiveJitterBuffer<T> {
     const absIndex = this.headIndex + relativeIndex;
     const frame = this.frames.splice(absIndex, 1)[0];
     return frame?.value;
+  }
+
+  /** Frames whose buffer delay has elapsed: what the next drain would release. */
+  readyCount(now: number): number {
+    const targetCutoff = now - this.targetMs;
+    let ready = 0;
+    for (let index = this.headIndex; index < this.frames.length; index += 1) {
+      const frame = this.frames[index];
+      if (frame && frame.receivedAt <= targetCutoff) ready += 1;
+    }
+    return ready;
+  }
+
+  /**
+   * Skip to live: discard the oldest ready frames and keep the newest `keep`.
+   * Each one is a late drop, counted here so no caller can forget to.
+   */
+  dropReady(now: number, keep: number): number {
+    const excess = this.readyCount(now) - Math.max(0, keep);
+    if (excess <= 0) return 0;
+
+    const targetCutoff = now - this.targetMs;
+    let dropped = 0;
+    let writeIndex = 0;
+    for (let readIndex = this.headIndex; readIndex < this.frames.length; readIndex += 1) {
+      const candidate = this.frames[readIndex];
+      if (!candidate) continue;
+      if (dropped < excess && candidate.receivedAt <= targetCutoff) {
+        dropped += 1;
+        continue;
+      }
+      this.frames[writeIndex] = candidate;
+      writeIndex += 1;
+    }
+    this.frames.length = writeIndex;
+    this.headIndex = 0;
+    this.lateDrops += dropped;
+    return dropped;
+  }
+
+  /** Audio discarded after it left this buffer still counts as dropped late. */
+  noteLateDrops(count: number): void {
+    if (count > 0) this.lateDrops += count;
   }
 
   /**
@@ -248,6 +291,15 @@ export class AdaptiveJitterBuffer<T> {
       return notExposed("No inter-arrival interval has been observed on this track.");
     }
     return measured(this.jitterMs);
+  }
+
+  /** A run of underruns means the target is too tight for this path. */
+  private noteUnderrun(): void {
+    this.underruns += 1;
+    if (this.underruns % 8 === 0) {
+      this.jitterMs += AUDIO_FRAME_DURATION_MS / 2;
+      this.retarget();
+    }
   }
 
   private retarget(): void {

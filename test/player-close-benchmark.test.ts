@@ -27,7 +27,6 @@ describe("TrackPlayer and RoomSession close performance benchmark", () => {
         displayName: "Bench Host",
         storedAt: Date.now(),
       },
-      presenterMode: false,
     });
 
     const playersMap = (session as unknown as { players: Map<string, TrackPlayer> }).players;
@@ -70,7 +69,6 @@ describe("TrackPlayer and RoomSession close performance benchmark", () => {
         displayName: "Bench Host",
         storedAt: Date.now(),
       },
-      presenterMode: false,
     });
 
     const runs = 10000;

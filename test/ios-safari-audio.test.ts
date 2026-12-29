@@ -275,7 +275,6 @@ describe("foreground audio standards", () => {
         displayName: "Test participant",
         storedAt: 0,
       },
-      presenterMode: false,
     });
     const internal = session as unknown as {
       phase: SessionPhase;

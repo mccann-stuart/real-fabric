@@ -95,7 +95,7 @@ export async function probeRelayReachability(options: ProbeOptions): Promise<Pro
       state: "unsupported",
       detail:
         "This browser does not expose WebTransport, so HTTP/3 reachability cannot be tested from here.",
-      remediation: "Open the demo on the pinned browser and version named in the README.",
+      remediation: "Open the room in a supported browser and version named in the README.",
       elapsedMs: null,
       reliability: "Not exposed",
       congestionControl: "Not exposed",

@@ -24,10 +24,7 @@ export interface RoomSessionHandle {
   leave: () => Promise<void>;
 }
 
-export function useRoomSession(
-  stored: StoredSession | null,
-  presenterMode: boolean,
-): RoomSessionHandle {
+export function useRoomSession(stored: StoredSession | null): RoomSessionHandle {
   const [state, setState] = useState<SessionState | null>(null);
   const [reclaimed, setReclaimed] = useState(false);
   const [error, setError] = useState("");
@@ -53,7 +50,7 @@ export function useRoomSession(
         currentRef.current = opened.session;
         setReclaimed(opened.reclaimed);
 
-        created = new RoomSession({ session: opened.session, presenterMode });
+        created = new RoomSession({ session: opened.session });
         sessionRef.current = created;
         unsubscribe = created.subscribe(setState);
         await created.start(opened.room);
@@ -72,8 +69,8 @@ export function useRoomSession(
       sessionRef.current = null;
     };
     // `stored` must be a stable reference from the caller: re-running this
-    // would tear down a live session and rejoin mid-demo.
-  }, [stored, presenterMode]);
+    // would tear down a live session and rejoin mid-call.
+  }, [stored]);
 
   useEffect(() => {
     // A closed tab must start the 60-second window rather than leaving the

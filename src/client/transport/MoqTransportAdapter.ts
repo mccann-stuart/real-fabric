@@ -173,13 +173,22 @@ export interface MoqRequestRefusal {
   reason: string;
 }
 
+/** MOQT request error 0x10: the track is not available at the publisher. */
+const TRACK_DOES_NOT_EXIST = 16;
+
+/**
+ * Whether a subscription was refused only because nobody publishes the track
+ * yet. The error code decides: the reason phrase is free text that each relay
+ * words its own way. The draft-18 relay says "no publisher", where an earlier
+ * relay said "Track not found", and matching on that text made a listener give
+ * up for good on anyone who started audio after them.
+ */
 export function isTrackNotFoundError(error: unknown): error is MoqTransportError {
   return (
     error instanceof MoqTransportError &&
     error.code === "request_refused" &&
     error.request?.operation === "track_subscription" &&
-    error.request.errorCode === 16 &&
-    /track not found/i.test(error.request.reason)
+    error.request.errorCode === TRACK_DOES_NOT_EXIST
   );
 }
 

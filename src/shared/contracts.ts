@@ -26,14 +26,12 @@ export const REJOIN_WINDOW_MS = MINUTE_MS;
 export const ROOM_LIFETIME_MS = 20 * MINUTE_MS;
 /** FR1: empty rooms expire well before the hard stop. */
 export const EMPTY_ROOM_EXPIRY_MS = 15 * MINUTE_MS;
-/** FR4: hard cap on consecutive AI-to-AI turns once a presenter enables them. */
+/** FR4: hard cap on consecutive AI-to-AI turns once the room owner enables them. */
 export const AI_TO_AI_TURN_CAP = 6;
 /** FR8: a routing change must take effect within this budget. */
 export const ROUTING_CHANGE_BUDGET_MS = 500;
 /** H6: audible stop after human onset. */
 export const BARGE_IN_BUDGET_MS = 300;
-/** H11: presenter simulation is configurable, not a fixed cast. */
-export const MAX_SIMULATED_PARTICIPANTS = 24;
 
 export type ParticipantRole = "human" | "ai";
 export type ParticipantState = "connected" | "reconnecting" | "left";
@@ -59,8 +57,6 @@ export interface Participant {
   state: ParticipantState;
   joinedAt: number;
   reconnectUntil: number | null;
-  /** H11: presenter simulation must be unmistakable everywhere it appears. */
-  simulated: boolean;
   /** H5: an AI's own address. Null for humans. */
   address: string | null;
   /** H5: spoken wake name, where the addressing mechanism is a wake name. */
@@ -82,7 +78,7 @@ export interface RoutingPreference {
   updatedAt: number;
 }
 
-/** FR4: AI-to-AI is off by default and capped when a presenter enables it. */
+/** FR4: AI-to-AI is off by default and capped when the room owner enables it. */
 export interface AiToAiState {
   enabled: boolean;
   consecutiveTurns: number;
@@ -99,7 +95,7 @@ export interface FloorState {
   queue: string[];
 }
 
-/** Presenter-only floor replies. Turn IDs never appear in room snapshots. */
+/** Owner-only floor replies. Turn IDs never appear in room snapshots. */
 export interface FloorRequestResult {
   granted: boolean;
   room: RoomSnapshot;
@@ -131,14 +127,6 @@ export interface TransportStatus {
   routingEnforcement: RoutingEnforcement;
 }
 
-export interface PresenterConfiguration {
-  /** H11: how many labelled simulated participants the presenter asked for. */
-  simulatedHumans: number;
-  simulatedAis: number;
-  /** FR4: scripted responses, clearly labelled, when no live pipeline exists. */
-  scriptedResponses: boolean;
-}
-
 export interface RoomSnapshot {
   code: string;
   createdAt: number;
@@ -151,7 +139,6 @@ export interface RoomSnapshot {
   transport: TransportStatus;
   aiToAi: AiToAiState;
   floor: FloorState;
-  presenter: PresenterConfiguration;
   /** H8: any composition with at least one human is valid. */
   composition: { humans: number; ais: number; valid: boolean };
 }

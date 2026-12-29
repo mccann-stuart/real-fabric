@@ -1,6 +1,6 @@
 import { type Measurement, measured, notExposed } from "../../shared/measurement";
 import { MeanMetric } from "../telemetry/MeanMetric";
-import { AdaptiveJitterBuffer } from "./AdaptiveJitterBuffer";
+import { AdaptiveJitterBuffer, MAXIMUM_BUFFER_MS } from "./AdaptiveJitterBuffer";
 import { type DriftCorrection, DriftEstimator } from "./DriftEstimator";
 import { AUDIO_FRAME_DURATION_MS, type AudioFrameMetadata, decodeAudioObject } from "./frame";
 import { MEDIA_SAMPLE_RATE, type MixerGraph } from "./MixerGraph";
@@ -37,6 +37,17 @@ export const MAXIMUM_DRAIN_FRAMES_PER_CALL = 25;
 /** SEC-10: pause submissions while the browser decoder is already backlogged. */
 export const MAXIMUM_DECODER_QUEUE_SIZE = 16;
 const MAXIMUM_PENDING_DECODE_TIMINGS = 256;
+/**
+ * The mixing worklet plays what it is handed at the output clock's pace and
+ * never trims, so audio released faster than real time — a burst after a
+ * network stall — would otherwise sit in its ring as standing delay for the
+ * rest of the call. Released-but-unplayed audio is therefore held to the same
+ * bound as the jitter buffer; past it the track skips to the live edge and the
+ * discarded frames are counted as late drops (FR3, H13).
+ */
+export const MAXIMUM_PLAYOUT_BACKLOG_MS = MAXIMUM_BUFFER_MS;
+/** Frames kept at a skip: the newest ready one restarts playout, as a first frame would. */
+export const LIVE_EDGE_FRAMES = 1;
 export const DRIFT_RECOVERY_OBSERVATIONS = 50;
 
 export interface TrackPlayerCallbacks {
@@ -46,6 +57,8 @@ export interface TrackPlayerCallbacks {
   onDriftRecovered?: (trackId: string) => void;
   /** §10.5: a concealed gap is a quality warning, never silent. */
   onConcealment?: (trackId: string, frames: number, kind: ConcealmentKind) => void;
+  /** §10.5: the track fell behind live and stale audio was discarded to catch up. */
+  onSkipToLive?: (trackId: string, frames: number) => void;
   onError?: (trackId: string, error: Error) => void;
 }
 
@@ -67,6 +80,16 @@ export class TrackPlayer {
   private readonly receiverHold = new MeanMetric();
   private readonly decodeCallback = new MeanMetric();
   private readonly pendingDecodeStartedAt = new Map<number, number>();
+  /** Decodes submitted before a flush; their output must not reach the mixer. */
+  private readonly flushedDecodes = new Set<number>();
+  /**
+   * When the audio already released to the mixer is expected to finish playing.
+   * A main-thread estimate of the worklet ring, which reports its own depth too
+   * coarsely to act on per frame.
+   */
+  private playoutFrontierAt = 0;
+  private playoutRatio = 1;
+  private silenceTrimmedFrames = 0;
   private decoderReleased = false;
   private lastPlayedSequence: number | null = null;
   private concealedFrames = 0;
@@ -132,6 +155,7 @@ export class TrackPlayer {
     if (outputClock.exposed) this.drift.observe(decoded.metadata.mediaTimestamp, outputClock.value);
     const correction = this.drift.recordCorrection(now);
     if (correction) {
+      this.playoutRatio = correction.ratio;
       this.mixer.setRatio(this.trackId, correction.ratio);
       this.callbacks.onDriftCorrection?.(correction);
     }
@@ -162,6 +186,7 @@ export class TrackPlayer {
 
   /** Releases frames whose buffer delay has elapsed into the decoder. */
   drain(now: number): void {
+    this.skipToLiveIfBehind(now);
     let drainedCount = 0;
     while (drainedCount < MAXIMUM_DRAIN_FRAMES_PER_CALL) {
       if (
@@ -173,13 +198,75 @@ export class TrackPlayer {
       }
       const next = this.buffer.pull(now);
       if (!next) break;
+      drainedCount += 1;
+      if (this.trimSilence(next.metadata, now)) continue;
       this.receiverHold.observe(Math.max(0, now - next.receivedAt));
-      this.concealGapBefore(next.metadata.sequence);
+      this.concealGapBefore(next.metadata.sequence, now);
       this.lastPlayedSequence = next.metadata.sequence;
       this.decodeFrame(next.metadata, next.frame, now);
-      drainedCount += 1;
+      this.notePlayout(now);
     }
     this.rebuildIfSettled(now);
+  }
+
+  /**
+   * FR3: latency stays bounded. If releasing what is ready would leave more
+   * than the bound waiting to be heard, the oldest audio is given up instead:
+   * the ring is emptied, the newest ready frames restart playout at the live
+   * edge, and everything discarded is counted as dropped late.
+   */
+  private skipToLiveIfBehind(now: number): void {
+    const ready = this.buffer.readyCount(now);
+    if (ready === 0) return;
+    const queuedMs = this.queuedPlayoutMs(now);
+    if (queuedMs + ready * AUDIO_FRAME_DURATION_MS <= MAXIMUM_PLAYOUT_BACKLOG_MS) return;
+
+    const flushedFrames = Math.round(queuedMs / AUDIO_FRAME_DURATION_MS);
+    this.buffer.noteLateDrops(flushedFrames);
+    const dropped = this.buffer.dropReady(now, LIVE_EDGE_FRAMES) + flushedFrames;
+    this.flushPlayout();
+    // The skipped audio was given up on purpose. Concealing it would put the
+    // delay straight back.
+    this.lastPlayedSequence = null;
+    this.concealer.reset();
+    this.callbacks.onSkipToLive?.(this.trackId, dropped);
+  }
+
+  /**
+   * A pause is where standing delay can be handed back without anyone hearing
+   * the join: while audio is still queued ahead of it, a frame the publisher
+   * marked as not speaking is consumed rather than played.
+   */
+  private trimSilence(metadata: AudioFrameMetadata, now: number): boolean {
+    if (metadata.endOfTurn !== true) return false;
+    if (this.queuedPlayoutMs(now) <= AUDIO_FRAME_DURATION_MS) return false;
+    // Consumed, not lost: the next frame must not conceal it.
+    this.lastPlayedSequence = metadata.sequence;
+    this.silenceTrimmedFrames += 1;
+    return true;
+  }
+
+  private queuedPlayoutMs(now: number): number {
+    return Math.max(0, this.playoutFrontierAt - now);
+  }
+
+  /** One frame handed to the mixer extends playout by a frame at the ring's rate. */
+  private notePlayout(now: number): void {
+    this.playoutFrontierAt =
+      Math.max(now, this.playoutFrontierAt) + AUDIO_FRAME_DURATION_MS / this.playoutRatio;
+  }
+
+  /** Empties this track's ring and disowns whatever is still inside the decoder. */
+  private flushPlayout(): void {
+    this.mixer.flush(this.trackId);
+    for (const timestamp of this.pendingDecodeStartedAt.keys()) this.flushedDecodes.add(timestamp);
+    this.pendingDecodeStartedAt.clear();
+    // A decoder that never answers must not grow this set without limit.
+    for (const timestamp of this.flushedDecodes) {
+      if (this.flushedDecodes.size <= MAXIMUM_PENDING_DECODE_TIMINGS) break;
+      this.flushedDecodes.delete(timestamp);
+    }
+    this.playoutFrontierAt = 0;
   }
 
   /**
@@ -187,7 +274,7 @@ export class TrackPlayer {
    * dropped late. Opus packet loss concealment fills them so pitch continues,
    * and a sustained run becomes comfort noise rather than a held buzz.
    */
-  private concealGapBefore(sequence: number): void {
+  private concealGapBefore(sequence: number, now: number): void {
     if (this.lastPlayedSequence === null) return;
     const missing = sequence - this.lastPlayedSequence - 1;
     if (missing <= 0) return;
@@ -199,6 +286,7 @@ export class TrackPlayer {
       if (!concealment) break;
       kind = concealment.kind;
       this.mixer.pushSamples(this.trackId, concealment.samples);
+      this.notePlayout(now);
       this.concealedFrames += 1;
       if (concealment.kind === "comfort_noise") this.comfortNoiseFrames += 1;
     }
@@ -220,7 +308,8 @@ export class TrackPlayer {
     if (!silent && !deferredTooLong) return;
 
     this.buffer.clear();
-    this.mixer.flush(this.trackId);
+    this.flushPlayout();
+    this.playoutRatio = 1;
     this.mixer.setRatio(this.trackId, 1);
     this.drift.reset();
     this.concealer.reset();
@@ -253,7 +342,7 @@ export class TrackPlayer {
     }
     const dropped = this.buffer.cancelGroup(groupId);
     // Drop what the worklet already holds too, or the tail still plays.
-    this.mixer.flush(this.trackId);
+    this.flushPlayout();
     this.mixer.setTrackActive(this.trackId, false);
     // A cancelled turn is not a lost frame: resume from whatever comes next
     // rather than concealing the gap the cancellation deliberately created.
@@ -270,6 +359,7 @@ export class TrackPlayer {
     this.buffer.clear();
     this.concealer.reset();
     this.lastPlayedSequence = null;
+    this.playoutFrontierAt = 0;
     this.mixer.removeTrack(this.trackId);
   }
 
@@ -292,6 +382,7 @@ export class TrackPlayer {
     cancelledDrops: Measurement<number>;
     concealedFrames: Measurement<number>;
     comfortNoiseFrames: Measurement<number>;
+    trimmedSilenceFrames: Measurement<number>;
     depthMs: Measurement<number>;
     targetMs: Measurement<number>;
     skewPpm: Measurement<number>;
@@ -308,6 +399,7 @@ export class TrackPlayer {
       cancelledDrops: measured(this.buffer.cancelledDrops),
       concealedFrames: measured(this.concealedFrames),
       comfortNoiseFrames: measured(this.comfortNoiseFrames),
+      trimmedSilenceFrames: measured(this.silenceTrimmedFrames),
       depthMs: measured(this.buffer.depthMs),
       targetMs: measured(this.buffer.targetMs),
       skewPpm: this.drift.skewPpm(),
@@ -390,6 +482,8 @@ export class TrackPlayer {
         this.pendingDecodeStartedAt.delete(data.timestamp);
         this.decodeCallback.observe(Math.max(0, this.now() - decodeStartedAt));
       }
+      // Submitted before a flush: it belongs to audio that was given up.
+      if (this.flushedDecodes.delete(data.timestamp)) return;
       const samples = new Float32Array(data.numberOfFrames);
       data.copyTo(samples, { planeIndex: 0 });
       // The concealer keeps its own copy; the original is transferred away.
@@ -404,5 +498,6 @@ export class TrackPlayer {
     if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
     this.decoder = null;
     this.pendingDecodeStartedAt.clear();
+    this.flushedDecodes.clear();
   }
 }

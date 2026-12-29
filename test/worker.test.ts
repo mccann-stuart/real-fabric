@@ -387,7 +387,6 @@ describe("Real Fabric Worker", () => {
           participantId: created.participant.id,
           rejoinToken: created.rejoinToken,
           displayName: "Atlas",
-          simulated: true,
         }),
       },
     );

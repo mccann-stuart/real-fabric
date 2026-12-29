@@ -22,6 +22,7 @@ import {
   RoomSession,
   rememberRelayCredential,
   type SessionPhase,
+  SUBSCRIPTION_STEADY_RETRY_MS,
   subscriptionRetryDelay,
 } from "../src/client/session/RoomSession";
 import { SessionEventLog } from "../src/client/session/SessionEventLog";
@@ -287,7 +288,7 @@ describe("M1 — draft registry and relay interoperability", () => {
     const adapter = new MoqTransportAdapter();
 
     await expect(
-      adapter.subscribe({ namespace: "demo/room", name: "audio/participant" }),
+      adapter.subscribe({ namespace: "fabric/room", name: "audio/participant" }),
     ).rejects.toMatchObject({ code: "session_closed" });
   });
 });
@@ -394,7 +395,6 @@ describe("M1 — bounded session recovery", () => {
         displayName: "Test participant",
         storedAt: 0,
       },
-      presenterMode: false,
       now: () => 3_000,
     });
     const internal = session as unknown as {
@@ -414,6 +414,7 @@ describe("M1 — bounded session recovery", () => {
             cancelledDrops: Measurement<number>;
             concealedFrames: Measurement<number>;
             comfortNoiseFrames: Measurement<number>;
+            trimmedSilenceFrames: Measurement<number>;
             depthMs: Measurement<number>;
             targetMs: Measurement<number>;
             skewPpm: Measurement<number>;
@@ -472,6 +473,7 @@ describe("M1 — bounded session recovery", () => {
             cancelledDrops: measured(2),
             concealedFrames: measured(3),
             comfortNoiseFrames: measured(1),
+            trimmedSilenceFrames: measured(6),
             depthMs: measured(80),
             targetMs: measured(90),
             skewPpm: measured(-400),
@@ -553,6 +555,7 @@ describe("M1 — bounded session recovery", () => {
         cancelledDrops: measured(0),
         concealedFrames: measured(4),
         comfortNoiseFrames: measured(3),
+        trimmedSilenceFrames: measured(2),
         depthMs: measured(30),
         targetMs: measured(100),
         receiverHoldMs: measured(80),
@@ -573,6 +576,7 @@ describe("M1 — bounded session recovery", () => {
         3 + (firstStats.comfortNoiseFrames.exposed ? firstStats.comfortNoiseFrames.value : 0),
       ),
     );
+    expect(combined.trimmedSilenceFrames).toEqual(measured(8));
     expect(combined.lateDropRate).toEqual(measured(5 / 150));
     expect(combined.aggregateBufferMs).toEqual(measured(110));
     expect(combined.worstBufferMs).toEqual(measured(80));
@@ -591,7 +595,6 @@ describe("M1 — bounded session recovery", () => {
         displayName: "Test participant",
         storedAt: 0,
       },
-      presenterMode: false,
       now: () => 3_000,
     });
     const internal = session as unknown as {
@@ -632,7 +635,6 @@ describe("M1 — bounded session recovery", () => {
         displayName: "Test participant",
         storedAt: 0,
       },
-      presenterMode: false,
       now: () => now,
     });
     const internal = session as unknown as {
@@ -723,7 +725,6 @@ describe("M1 — bounded session recovery", () => {
         displayName: "Test participant",
         storedAt: 0,
       },
-      presenterMode: false,
       now: () => 3_000,
     });
     const internal = session as unknown as {
@@ -755,6 +756,7 @@ describe("M1 — bounded session recovery", () => {
             cancelledDrops: unobservable,
             concealedFrames: unobservable,
             comfortNoiseFrames: unobservable,
+            trimmedSilenceFrames: unobservable,
             depthMs: unobservable,
             targetMs: unobservable,
             skewPpm: unobservable,
@@ -772,6 +774,7 @@ describe("M1 — bounded session recovery", () => {
     expect(metrics.cancelledDrops.exposed).toBe(false);
     expect(metrics.concealedFrames.exposed).toBe(false);
     expect(metrics.comfortNoiseFrames.exposed).toBe(false);
+    expect(metrics.trimmedSilenceFrames.exposed).toBe(false);
   });
 
   it("waits for an explicit audio action before microphone or transport", async () => {
@@ -783,7 +786,6 @@ describe("M1 — bounded session recovery", () => {
         displayName: "Test participant",
         storedAt: 0,
       },
-      presenterMode: false,
     });
     const order: string[] = [];
     vi.spyOn(session, "startPublishing").mockImplementation(async () => {
@@ -827,7 +829,6 @@ describe("M1 — bounded session recovery", () => {
         displayName: "Human one",
         storedAt: 0,
       },
-      presenterMode: false,
     });
     const stream = new ReadableStream<{
       groupId: number;
@@ -866,9 +867,9 @@ describe("M1 — bounded session recovery", () => {
     internal.room = {
       code: "AAAAAAAAAAAAAAAAAAAA",
       participants: [
-        { id: "human-1", role: "human", state: "connected", simulated: false },
-        { id: "human-2", role: "human", state: "connected", simulated: false },
-        { id: "simulated-human", role: "human", state: "connected", simulated: true },
+        { id: "human-1", role: "human", state: "connected" },
+        { id: "human-2", role: "human", state: "connected" },
+        { id: "departed-human", role: "human", state: "left" },
       ],
       routing: [],
     } as unknown as RoomSnapshot;
@@ -877,7 +878,7 @@ describe("M1 — bounded session recovery", () => {
     await internal.reconcileSubscriptions();
     expect(subscribe).toHaveBeenCalledTimes(1);
     expect(subscribe.mock.calls[0]?.[0]).toMatchObject({
-      namespace: "demo/AAAAAAAAAAAAAAAAAAAA/human-2",
+      namespace: "fabric/AAAAAAAAAAAAAAAAAAAA/human-2",
       name: "audio/human-2",
     });
     expect(internal.snapshot().subscribedParticipantIds).toEqual([]);
@@ -897,7 +898,6 @@ describe("M1 — bounded session recovery", () => {
         displayName: "Human one",
         storedAt: 0,
       },
-      presenterMode: false,
     });
     const closedStream = () =>
       new ReadableStream<{ groupId: number; objectId: number; payload: Uint8Array }>({
@@ -921,8 +921,8 @@ describe("M1 — bounded session recovery", () => {
     internal.room = {
       code: "AAAAAAAAAAAAAAAAAAAA",
       participants: [
-        { id: "human-1", role: "human", state: "connected", simulated: false },
-        { id: "human-2", role: "human", state: "connected", simulated: false },
+        { id: "human-1", role: "human", state: "connected" },
+        { id: "human-2", role: "human", state: "connected" },
       ],
       routing: [],
     } as unknown as RoomSnapshot;
@@ -960,7 +960,6 @@ describe("M1 — bounded session recovery", () => {
         displayName: "Human one",
         storedAt: 0,
       },
-      presenterMode: false,
     });
     const internal = session as unknown as {
       phase: SessionPhase;
@@ -1006,7 +1005,6 @@ describe("M1 — bounded session recovery", () => {
         displayName: "Test participant",
         storedAt: 0,
       },
-      presenterMode: false,
     });
     const room = {
       code: "AAAAAAAAAAAAAAAAAAAA",
@@ -1024,7 +1022,9 @@ describe("M1 — bounded session recovery", () => {
 
     await internal.discover(room);
 
-    expect(internal.transport.subscribeNamespace).toHaveBeenCalledWith("demo/AAAAAAAAAAAAAAAAAAAA");
+    expect(internal.transport.subscribeNamespace).toHaveBeenCalledWith(
+      "fabric/AAAAAAAAAAAAAAAAAAAA",
+    );
     expect(internal.snapshot().room?.transport.discovery).toBe("subscribe_namespace");
   });
 
@@ -1037,7 +1037,6 @@ describe("M1 — bounded session recovery", () => {
         displayName: "Test participant",
         storedAt: 0,
       },
-      presenterMode: false,
     });
     const room = {
       code: "AAAAAAAAAAAAAAAAAAAA",
@@ -1074,7 +1073,6 @@ describe("M1 — bounded session recovery", () => {
         displayName: "Test participant",
         storedAt: 0,
       },
-      presenterMode: false,
     });
     const room = {
       code: "AAAAAAAAAAAAAAAAAAAA",
@@ -1113,7 +1111,6 @@ describe("M1 — bounded session recovery", () => {
           displayName: "Test participant",
           storedAt: 0,
         },
-        presenterMode: false,
         now: () => 1_000,
       });
       const termination = new MoqTransportError(
@@ -1185,7 +1182,6 @@ describe("M1 — bounded session recovery", () => {
           displayName: "Test participant",
           storedAt: 0,
         },
-        presenterMode: false,
       });
       let transportState: "connected" | "closed" = "connected";
       const internal = session as unknown as {
@@ -1240,7 +1236,6 @@ describe("M1 — bounded session recovery", () => {
           displayName: "Test participant",
           storedAt: 0,
         },
-        presenterMode: false,
         now: () => 1_000,
       });
       const internal = session as unknown as {
@@ -1277,7 +1272,6 @@ describe("M1 — bounded session recovery", () => {
           displayName: "Test participant",
           storedAt: 0,
         },
-        presenterMode: false,
         now: () => now,
       });
       const internal = session as unknown as {
@@ -1373,7 +1367,7 @@ describe("M1 — bounded session recovery", () => {
     }));
     client.webTransport = { createBidirectionalStream } as unknown as WebTransport;
     const subscription = await client.subscribe({
-      fullTrackName: FullTrackName.tryNew("demo/room", "audio/participant"),
+      fullTrackName: FullTrackName.tryNew("fabric/room", "audio/participant"),
       priority: 0,
       groupOrder: GroupOrder.Original,
       forward: true,
@@ -1399,7 +1393,12 @@ describe("M1 — bounded session recovery", () => {
     const client = Reflect.construct(MOQtailClient, []) as MOQtailClient;
     const reset = vi.fn().mockResolvedValue(undefined);
     const requestStream = { reset } as unknown as RequestStream;
-    const message = new Publish(7n, FullTrackName.tryNew("demo/room", "audio/participant"), 3n, []);
+    const message = new Publish(
+      7n,
+      FullTrackName.tryNew("fabric/room", "audio/participant"),
+      3n,
+      [],
+    );
     const reader = client.acceptPushedTrack(message, requestStream).getReader();
     const waitingForObject = reader.read();
 
@@ -1462,7 +1461,7 @@ describe("M1 — bounded session recovery", () => {
     };
     internal.client = client;
     internal.stats = { ...adapter.sessionStats(), state: "connected" };
-    const track = { namespace: "demo/room", name: "audio/participant" };
+    const track = { namespace: "fabric/room", name: "audio/participant" };
     const first = adapter.publish(track, { groupId: 1, objectId: 1, payload: new Uint8Array([1]) });
     const second = adapter.publish(track, {
       groupId: 1,
@@ -1539,7 +1538,7 @@ describe("M1 — bounded session recovery", () => {
 
     await expect(
       adapter.publish(
-        { namespace: "demo/room", name: "audio/participant" },
+        { namespace: "fabric/room", name: "audio/participant" },
         { groupId: 1, objectId: 1, payload: new Uint8Array([1]) },
       ),
     ).rejects.toMatchObject({
@@ -1573,7 +1572,7 @@ describe("M1 — bounded session recovery", () => {
     };
     internal.client = client;
     internal.stats = { ...adapter.sessionStats(), state: "connected" };
-    const track = { namespace: "demo/room/participant", name: "audio/participant" };
+    const track = { namespace: "fabric/room/participant", name: "audio/participant" };
     const message = new Publish(7n, FullTrackName.tryNew(track.namespace, track.name), 3n, []);
     const pushedStream = new ReadableStream<never>();
 
@@ -1607,7 +1606,7 @@ describe("M1 — bounded session recovery", () => {
     };
     internal.client = client;
     internal.stats = { ...adapter.sessionStats(), state: "connected" };
-    const track = { namespace: "demo/room/participant", name: "audio/participant" };
+    const track = { namespace: "fabric/room/participant", name: "audio/participant" };
     const message = new Publish(7n, FullTrackName.tryNew(track.namespace, track.name), 3n, []);
     const cancel = vi.fn().mockResolvedValue(undefined);
     const stream = { cancel } as unknown as ReadableStream<never>;
@@ -1632,7 +1631,6 @@ describe("M1 — bounded session recovery", () => {
         displayName: "Human one",
         storedAt: 0,
       },
-      presenterMode: false,
     });
     const internal = session as unknown as {
       room: RoomSnapshot;
@@ -1641,28 +1639,28 @@ describe("M1 — bounded session recovery", () => {
     internal.room = {
       code: "AAAAAAAAAAAAAAAAAAAA",
       participants: [
-        { id: "human-1", role: "human", state: "connected", simulated: false },
-        { id: "human-2", role: "human", state: "connected", simulated: false },
-        { id: "ai-1", role: "ai", state: "connected", simulated: false },
+        { id: "human-1", role: "human", state: "connected" },
+        { id: "human-2", role: "human", state: "connected" },
+        { id: "ai-1", role: "ai", state: "connected" },
       ],
       routing: [],
     } as unknown as RoomSnapshot;
 
     expect(
       internal.shouldAcceptPublishedTrack({
-        namespace: "demo/AAAAAAAAAAAAAAAAAAAA/human-2",
+        namespace: "fabric/AAAAAAAAAAAAAAAAAAAA/human-2",
         name: "audio/human-2",
       }),
     ).toBe(true);
     expect(
       internal.shouldAcceptPublishedTrack({
-        namespace: "demo/AAAAAAAAAAAAAAAAAAAA/ai-1",
+        namespace: "fabric/AAAAAAAAAAAAAAAAAAAA/ai-1",
         name: "audio/ai-1",
       }),
     ).toBe(true);
     expect(
       internal.shouldAcceptPublishedTrack({
-        namespace: "demo/AAAAAAAAAAAAAAAAAAAA/human-1",
+        namespace: "fabric/AAAAAAAAAAAAAAAAAAAA/human-1",
         name: "audio/human-1",
       }),
     ).toBe(false);
@@ -1688,7 +1686,7 @@ describe("M1 — bounded session recovery", () => {
     internal.stats = { ...adapter.sessionStats(), state: "connected" };
     const message = new Publish(
       8n,
-      FullTrackName.tryNew("demo/room/participant", "audio/participant"),
+      FullTrackName.tryNew("fabric/room/participant", "audio/participant"),
       4n,
       [],
     );
@@ -1709,7 +1707,7 @@ describe("M1 — bounded session recovery", () => {
     const removeMappingByRequestId = vi.fn();
     const message = new Publish(
       8n,
-      FullTrackName.tryNew("demo/room/participant", "audio/participant"),
+      FullTrackName.tryNew("fabric/room/participant", "audio/participant"),
       4n,
       [],
     );
@@ -1743,16 +1741,31 @@ describe("M1 — bounded session recovery", () => {
     expect(removeMappingByRequestId).toHaveBeenCalledWith(2n);
   });
 
-  it("classifies only code-16 Track not found subscriptions as publisher-not-ready", () => {
+  it("classifies a code-16 subscription refusal as publisher-not-ready, however it is worded", () => {
+    // The reason phrase is the relay's own free text. The draft-18 relay says
+    // "no publisher"; an earlier one said "Track not found". The code decides.
+    for (const reason of ["Track not found", "no publisher", ""]) {
+      expect(
+        isTrackNotFoundError(
+          new MoqTransportError("request_refused", "refused", {
+            operation: "track_subscription",
+            errorCode: 16,
+            reason,
+          }),
+        ),
+        `reason '${reason}'`,
+      ).toBe(true);
+    }
+    // Any other refusal of a subscription is not a publisher still to arrive.
     expect(
       isTrackNotFoundError(
         new MoqTransportError("request_refused", "refused", {
           operation: "track_subscription",
-          errorCode: 16,
-          reason: "Track not found",
+          errorCode: 1,
+          reason: "no publisher",
         }),
       ),
-    ).toBe(true);
+    ).toBe(false);
     expect(
       isTrackNotFoundError(
         new MoqTransportError("request_refused", "refused", {
@@ -1764,11 +1777,15 @@ describe("M1 — bounded session recovery", () => {
     ).toBe(false);
   });
 
-  it("backs off missing-track subscriptions and stops automatically", () => {
-    expect(Array.from({ length: 6 }, (_, index) => subscriptionRetryDelay(index + 1))).toEqual([
-      500, 1_000, 2_000, 4_000, 5_000, 5_000,
+  it("backs off missing-track subscriptions, then keeps checking at a steady interval", () => {
+    expect(Array.from({ length: 3 }, (_, index) => subscriptionRetryDelay(index + 1))).toEqual([
+      500, 1_000, 2_000,
     ]);
-    expect(subscriptionRetryDelay(7)).toBeNull();
+    // It never stops: a participant may start audio at any point in the call.
+    for (const attempt of [4, 5, 50, 5_000]) {
+      expect(subscriptionRetryDelay(attempt)).toBe(SUBSCRIPTION_STEADY_RETRY_MS);
+    }
+    expect(SUBSCRIPTION_STEADY_RETRY_MS).toBe(2_000);
   });
 
   it("coalesces a frame-rate burst of the same transport failure", () => {

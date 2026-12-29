@@ -172,9 +172,7 @@ export const SubscriptionGraph = memo(function SubscriptionGraph({
           if (!point) return null;
           const nodeTitle = `${participant.displayName} (${
             participant.role === "ai" ? "AI" : "Human"
-          }${participant.simulated ? ", Simulated" : ""}${
-            participant.id === viewerId ? ", You" : ""
-          })`;
+          }${participant.id === viewerId ? ", You" : ""})`;
           return (
             <g key={participant.id}>
               <title>{nodeTitle}</title>
@@ -182,9 +180,7 @@ export const SubscriptionGraph = memo(function SubscriptionGraph({
                 cx={point.x}
                 cy={point.y}
                 r={NODE_RADIUS}
-                className={`graph-node graph-node--${participant.role}${
-                  participant.simulated ? " graph-node--simulated" : ""
-                }`}
+                className={`graph-node graph-node--${participant.role}`}
               />
               <text
                 x={point.x}
@@ -224,10 +220,6 @@ export const SubscriptionGraph = memo(function SubscriptionGraph({
                     {participant.displayName}
                     {isViewer ? " (You)" : ""}
                     {participant.role === "ai" ? " (AI)" : " (Human)"}
-                    {participant.simulated &&
-                    !participant.displayName.toLowerCase().includes("(simulated)")
-                      ? " (Simulated)"
-                      : ""}
                   </th>
                   <td>
                     {isViewer

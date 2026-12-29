@@ -118,7 +118,7 @@ Trade-off: this narrows cross-room blast radius but creates credential lifecycle
 - **Rule:** `authorization.any-human-global-room-control`
 - **Taxonomy:** CWE-862
 - **Severity / confidence:** High / High
-- **Status:** Remediated in codebase (10 September 2026). Room creator stored as `owner_id` in `room_meta`; `assertPresenter` in `src/worker/room.ts` enforces that only the room creator/presenter can execute presenter and AI lifecycle controls, returning HTTP 403 `presenter_only` for unauthorized humans. Validated by automated tests.
+- **Status:** Remediated in codebase (10 September 2026). Room creator stored as `owner_id` in `room_meta`; a guard in `src/worker/room.ts` enforces that only the room creator can execute AI lifecycle and floor controls, returning HTTP 403 for other humans. Validated by automated tests. Updated 29 December 2026: presenter simulation and its `/presenter` route were removed, so that attack surface no longer exists; the guard is now `assertOwner` and the error `owner_only`. The evidence and fix options below describe the code as originally reviewed.
 
 ### Evidence
 
@@ -877,7 +877,7 @@ Trade-off: produces shared authoritative recency, but depends on a trusted trans
 
 ### Remediated controls (as of 30 September 2026)
 
-- **SEC-02:** Persisted room creator as `owner_id` in `room_meta` and enforced `assertPresenter` in `src/worker/room.ts` to restrict AI lifecycle, floor administration and presenter simulation to the room presenter.
+- **SEC-02:** Persisted room creator as `owner_id` in `room_meta` and enforced a creator-only guard (now `assertOwner`) in `src/worker/room.ts` to restrict AI lifecycle and floor administration to the room creator. Presenter simulation was removed on 29 December 2026.
 - **SEC-04:** Projected detailed routing rows to the authenticated viewer across HTTP, join and WebSocket snapshots; public snapshots retain only anonymous `partialContextAiIds` state, and shared routing-change events omit the human ID.
 - **SEC-05 & SEC-06:** Replaced query-string WebSocket credentials with initial in-socket `{ type: "auth" }` authentication, and enforced at most 1 active control socket per participant in Durable Object storage.
 - **SEC-07 & SEC-08:** Enforced IP-based rate limiting on room joins (`enforceJoinRateLimit`) and bounded JSON request bodies to 32 KiB using a streaming reader (`readJsonObject`).
@@ -892,7 +892,7 @@ Trade-off: produces shared authoritative recency, but depends on a trusted trans
 ### Next steps and vision statements (Remaining backlog order)
 
 1. **SEC-01 (Vision target):** Replace the shared relay-wide token with participant- and room-scoped credentials once supported by the relay API, verifying enforcement with a live trace.
-2. **Milestone 3:** Bind floor grants and AI publication to an authenticated AI worker when the live speech pipeline is implemented. The presenter simulation remains labelled and cannot prove live worker authority.
+2. **Milestone 3:** Bind floor grants and AI publication to an authenticated AI worker when the live speech pipeline is implemented. Presenter simulation was removed on 29 December 2026; nothing in the application stands in for live worker authority.
 
 ## Closure checklist
 

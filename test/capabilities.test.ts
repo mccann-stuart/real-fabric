@@ -177,7 +177,6 @@ describe("Capabilities Evaluation", () => {
         displayName: "Test Human",
         storedAt: 0,
       },
-      presenterMode: false,
     });
 
     await session.startPublishing();

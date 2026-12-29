@@ -1,30 +1,30 @@
 /**
  * §4.3: the inspector shows timestamped connect, publish, subscribe,
- * unsubscribe, first-object, routing-change, barge-in, reconnect and close
- * events.
+ * unsubscribe, first-object, routing-change, reconnect and close events.
  *
  * Bounded, and it never carries a display name, credential or transcript —
  * FR6 forbids those, and this log is what the sanitised export is built from.
  */
 
-export type SessionEventKind =
-  | "connect"
-  | "publish"
-  | "subscribe"
-  | "unsubscribe"
-  | "first_object"
-  | "routing_change"
-  | "barge_in"
-  | "reconnect"
-  | "degradation"
-  | "drift"
+const SESSION_EVENT_KINDS = [
+  "connect",
+  "publish",
+  "subscribe",
+  "unsubscribe",
+  "first_object",
+  "routing_change",
+  "reconnect",
+  "degradation",
+  "drift",
   /** §10.5: a concealed gap, counted and named rather than played as a hole. */
-  | "concealment"
+  "concealment",
   /** §11.3: audio input devices appearing or disappearing. Counts, never labels. */
-  | "device"
-  | "failure"
-  | "simulation"
-  | "close";
+  "device",
+  "failure",
+  "close",
+] as const;
+
+export type SessionEventKind = (typeof SESSION_EVENT_KINDS)[number];
 
 export interface SessionEvent {
   id: string;
@@ -33,8 +33,6 @@ export interface SessionEvent {
   /** Opaque identifiers only. */
   subject: string | null;
   detail: string;
-  /** True where the line describes presenter simulation, not live transport. */
-  simulated: boolean;
 }
 
 const RETAINED_EVENTS = 200;
@@ -59,7 +57,7 @@ export class SessionEventLog {
   record(
     kind: SessionEventKind,
     detail: string,
-    options: { subject?: string; simulated?: boolean; at?: number } = {},
+    options: { subject?: string; at?: number } = {},
   ): SessionEvent {
     const at = options.at ?? Date.now();
     const subject = options.subject ?? null;
@@ -75,7 +73,6 @@ export class SessionEventLog {
       kind,
       subject,
       detail,
-      simulated: options.simulated ?? false,
     };
     this.events.unshift(event);
     if (this.events.length > RETAINED_EVENTS) this.events.pop();
@@ -121,7 +118,12 @@ export class SessionEventLog {
       if (!raw) return [];
       const parsed = JSON.parse(raw) as unknown;
       if (!Array.isArray(parsed)) return [];
-      return parsed.filter(isSessionEvent).slice(0, RETAINED_EVENTS);
+      // Rebuild each entry from the known fields, so a line persisted by an
+      // earlier build cannot carry a retired kind or an unlisted property.
+      return parsed
+        .filter(isSessionEvent)
+        .slice(0, RETAINED_EVENTS)
+        .map(({ id, at, kind, subject, detail }) => ({ id, at, kind, subject, detail }));
     } catch {
       return [];
     }
@@ -152,8 +154,8 @@ function isSessionEvent(value: unknown): value is SessionEvent {
     typeof event.id === "string" &&
     typeof event.at === "number" &&
     typeof event.kind === "string" &&
+    (SESSION_EVENT_KINDS as readonly string[]).includes(event.kind) &&
     (event.subject === null || typeof event.subject === "string") &&
-    typeof event.detail === "string" &&
-    typeof event.simulated === "boolean"
+    typeof event.detail === "string"
   );
 }

@@ -1,18 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Participant } from "../../shared/contracts";
-import { notExposed } from "../../shared/measurement";
 import type { ConfigurationMatch } from "../../shared/pinnedConfiguration";
-import { clearSession, configurePresenter, loadSession, setAiToAi } from "../api";
+import { clearSession, loadSession } from "../api";
 import { Brand } from "../components/Brand";
-import { DemoScriptPanel } from "../components/DemoScriptPanel";
 import { Inspector } from "../components/Inspector";
 import { LeaveRoomDialog } from "../components/LeaveRoomDialog";
 import { ParticipantCard } from "../components/ParticipantCard";
-import { PresenterStrip } from "../components/PresenterStrip";
 import { RoomStatusStack } from "../components/RoomStatusStack";
 import { RoomTopBar } from "../components/RoomTopBar";
 import { useRoomSession } from "../hooks/useRoomSession";
-import { DemoRunner } from "../presenter/DemoScript";
 import { layoutParticipants } from "../room/participantLayout";
 import { microphoneAction, representedFailureCodes } from "../room/roomPresentation";
 import type { TrackSubscriptionState } from "../session/RoomSession";
@@ -29,11 +25,8 @@ export function RoomPage({
   navigate: (path: string) => void;
 }) {
   const [stored] = useState(() => loadSession(code));
-  const presenterMode = sessionStorage.getItem(`real-fabric:presenter:${code}`) === "true";
-  const { state, session, reclaimed, error, startAudio, setMuted, retry, leave } = useRoomSession(
-    stored,
-    presenterMode,
-  );
+  const { state, session, reclaimed, error, startAudio, setMuted, retry, leave } =
+    useRoomSession(stored);
   const iphoneAudioCandidate = configuration.device === "iPhone" && configuration.liveAudioEligible;
   const iphoneCapabilitiesChecking =
     configuration.device === "iPhone" && configuration.status === "checking";
@@ -44,8 +37,6 @@ export function RoomPage({
   const [leaving, setLeaving] = useState(false);
   const [leaveError, setLeaveError] = useState<string | null>(null);
   const leaveDialog = useRef<HTMLDialogElement>(null);
-  const runner = useRef(new DemoRunner());
-  const [runnerTick, setRunnerTick] = useState(0);
   const prominentIds = useRef<string[]>([]);
 
   const room = state?.room ?? null;
@@ -166,47 +157,15 @@ export function RoomPage({
     [room, session, viewerId],
   );
 
-  const handleAddressDown = useCallback(
-    (aiId: string) => {
-      void session?.address(aiId);
-    },
-    [session],
-  );
-
-  const handleAddressUp = useCallback(
-    (aiId: string) => {
-      void session?.endTurn(aiId);
-    },
-    [session],
-  );
-
-  const demoContext = useCallback(() => {
-    const metrics = state?.metrics;
-    const participants = room?.participants ?? [];
-    const speaking = participants.filter(
-      (participant) => participant.role === "ai" && participant.pipeline === "speaking",
-    ).length;
-
-    const partialContext = room?.partialContextAiIds ?? [];
-
-    return {
-      msSinceRoomOpen: room ? Date.now() - room.createdAt : Number.MAX_SAFE_INTEGER,
-      participantCount: participants.length,
-      aisSpeaking: speaking,
-      publishedTracks: metrics?.publishedTracks ?? notExposed("No session state."),
-      subscribedTracks: metrics?.subscribedTracks ?? notExposed("No session state."),
-      lastBargeInMs: metrics?.lastBargeInMs ?? notExposed("No session state."),
-      lastRoutingChangeMs: metrics?.lastRoutingChangeMs ?? notExposed("No session state."),
-      partialContextAiIds: partialContext,
-      floorQueueLength: room?.floor.queue.length ?? 0,
-      // H12: the deduplicator refuses repeats, so a duplicate reaching playback
-      // would be a defect rather than a state to report as normal.
-      duplicatePlaybackDetected: false,
-      identityReclaimed: reclaimed,
-      // H15: every figure on screen goes through MeasurementValue.
-      unobservablesLabelled: true,
-    };
-  }, [state, room, reclaimed]);
+  /** FR6: the sanitised report carries counts and timings only (AC-14). */
+  const exportTelemetry = useCallback(() => {
+    if (!session) return;
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(session.telemetry.export(code));
+    link.download = `real-fabric-${code}-sanitised.json`;
+    link.click();
+    URL.revokeObjectURL(link.href);
+  }, [code, session]);
 
   if (!stored) {
     return (
@@ -251,8 +210,6 @@ export function RoomPage({
       subscription={subscriptionMap.get(participant.id)}
       onSubscription={changeSubscription}
       onRouting={changeRouting}
-      onAddressDown={handleAddressDown}
-      onAddressUp={handleAddressUp}
     />
   );
 
@@ -335,57 +292,10 @@ export function RoomPage({
             network={state.network}
             open={inspectorOpen}
             onClose={() => setInspectorOpen(false)}
+            onExport={exportTelemetry}
           />
         ) : null}
       </div>
-
-      {presenterMode && room && state && session ? (
-        <>
-          <PresenterStrip
-            room={room}
-            phase={state.phase}
-            metrics={state.metrics}
-            degradation={state.degradation}
-            lastError={state.failures[0] ?? null}
-            onSimulate={(humans, ais) => {
-              void configurePresenter(stored, {
-                simulatedHumans: humans,
-                simulatedAis: ais,
-                scriptedResponses: true,
-              });
-            }}
-            onAiToAi={(enabled) => {
-              void setAiToAi(stored, enabled ? "enable" : "disable");
-            }}
-            onExport={() => {
-              const link = document.createElement("a");
-              link.href = URL.createObjectURL(session.telemetry.export(code));
-              link.download = `real-fabric-${code}-sanitised.json`;
-              link.click();
-              URL.revokeObjectURL(link.href);
-            }}
-          />
-          <DemoScriptPanel
-            currentStep={runner.current.currentStep}
-            runs={runner.current.history}
-            cleanRuns={runner.current.cleanRuns}
-            releaseGateMet={runner.current.releaseGateMet}
-            running={runner.current.running}
-            onBegin={() => {
-              runner.current.begin();
-              setRunnerTick(runnerTick + 1);
-            }}
-            onRecord={(outcome) => {
-              runner.current.record(demoContext(), outcome);
-              setRunnerTick(runnerTick + 1);
-            }}
-            onAbandon={() => {
-              runner.current.abandon("Run abandoned by the presenter.");
-              setRunnerTick(runnerTick + 1);
-            }}
-          />
-        </>
-      ) : null}
 
       <RoomStatusStack
         configuration={configuration}
