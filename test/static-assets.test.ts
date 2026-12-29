@@ -17,6 +17,37 @@ function page(): Response {
   return new Response(PAGE, { headers: { "content-type": "text/html; charset=utf-8" } });
 }
 
+/**
+ * Reads a page with the runtime's own HTML parser, not a pattern: a tag in
+ * capitals, or one with an attribute a pattern did not expect, is still a tag.
+ */
+async function readPage(html: string) {
+  const scriptSources: (string | null)[] = [];
+  let notices = 0;
+  let noticeText = "";
+  const collect = {
+    text: (chunk: { text: string }) => {
+      noticeText += chunk.text;
+    },
+  };
+  await new HTMLRewriter()
+    .on("script", {
+      element: (element) => {
+        scriptSources.push(element.getAttribute("src"));
+      },
+    })
+    .on("#root > .boot-notice", {
+      element: () => {
+        notices += 1;
+      },
+    })
+    .on("#root > .boot-notice p", collect)
+    .on("#root > .boot-notice strong", collect)
+    .transform(new Response(html))
+    .arrayBuffer();
+  return { scriptSources, notices, noticeText: noticeText.replace(/\s+/g, " ") };
+}
+
 describe("missing built files", () => {
   it("treats only the built-file directories as built files", () => {
     expect(isBuiltFilePath("/assets/index-B1x2y3.js")).toBe(true);
@@ -136,17 +167,25 @@ describe("static asset configuration", () => {
     expect(wranglerConfig).toMatch(/"not_found_handling":\s*"single-page-application"/);
   });
 
-  it("states that the application has not started instead of leaving a blank page", () => {
-    const root = indexHtml.match(/<div id="root">([\s\S]*?)<\/div>\s*<script/)?.[1] ?? "";
-    expect(root).toContain('class="boot-notice"');
-    expect(root).toContain("Real Fabric has not started.");
-    expect(root).toContain("Reload the page");
+  it("states that the application has not started instead of leaving a blank page", async () => {
+    const shell = await readPage(indexHtml);
+    // Inside #root, so mounting the application replaces it.
+    expect(shell.notices).toBe(1);
+    expect(shell.noticeText).toContain("Real Fabric has not started.");
+    expect(shell.noticeText).toContain("Reload the page");
     // Hidden until the application has had six seconds to replace it.
     expect(indexHtml).toMatch(/\.boot-notice\s*\{[^}]*visibility:\s*hidden/);
     expect(indexHtml).toMatch(/animation:\s*boot-notice-reveal 0s linear 6s forwards/);
     // The page's CSP allows no inline script, so the notice cannot depend on one.
-    const scripts = indexHtml.match(/<script\b[^>]*>/g) ?? [];
-    expect(scripts.length).toBeGreaterThan(0);
-    for (const tag of scripts) expect(tag).toMatch(/\bsrc="/);
+    expect(shell.scriptSources.length).toBeGreaterThan(0);
+    for (const source of shell.scriptSources) expect(source).toBeTruthy();
+  });
+
+  it("reads script tags however they are written", async () => {
+    const shell = await readPage(
+      '<div id="root"></div><SCRIPT>inline()</SCRIPT><script\n data-x=">" src="/a.js"></script >',
+    );
+    expect(shell.scriptSources).toEqual([null, "/a.js"]);
+    expect(shell.notices).toBe(0);
   });
 });
